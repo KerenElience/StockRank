@@ -1,0 +1,17 @@
+[
+    {
+        "database": 
+        {
+            "olhcv_origin": "data/ohlcv_origin.duckdb",
+            "olhcv_qfq": "data/ohlcv_qfq.duckdb",
+            "olhcv_hfq": "data/ohlcv_hfq.duckdb"
+        }
+    },
+    {
+        "feature":
+        {
+            "raw_factor_panel": "data/factors/feature_panel_raw.parquet",
+            "rankz_factor_panel": "data/factors/feature_panel_clean.parquet"
+        }
+    }
+]
