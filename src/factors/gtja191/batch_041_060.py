@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_gtja191
+from src.factors.registry import FactorEntry, register_gtja191
 
 from ._ops import (
     abs_,
@@ -46,7 +46,10 @@ def gtja_041(panel: pl.DataFrame) -> pl.Series:
     Category: ``momentum``
     """
     inner = ts_max(delta(pl.col("vwap"), 3), 5)
-    staged = panel.with_columns(inner.alias("__g041_x"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        inner.alias("__g041_x"),
+    )
     return staged.select(
         (rank(pl.col("__g041_x")) * -1.0).alias("gtja_041").cast(pl.Float64)
     ).to_series()
@@ -70,7 +73,8 @@ def gtja_042(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         std_(pl.col("high"), 10).alias("__g042_s"),
         corr(pl.col("high"), pl.col("volume"), 10).alias("__g042_c"),
     )
@@ -151,10 +155,17 @@ def gtja_045(panel: pl.DataFrame) -> pl.Series:
     weighted = pl.col("close") * 0.6 + pl.col("open") * 0.4
     inner_d = delta(weighted, 1)
     corr_v = corr(pl.col("vwap"), mean(pl.col("volume"), 150), 15)
-    staged = panel.with_columns(inner_d.alias("__g045_d"))
-    staged = staged.with_columns(rank(pl.col("__g045_d")).alias("__g045_r"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        inner_d.alias("__g045_d"),
+        corr_v.alias("__g045_c"),
+    )
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__g045_c"),
+        rank(pl.col("__g045_d")).alias("__g045_r"),
+    )
     return staged.select(
-        (pl.col("__g045_r") * corr_v).alias("gtja_045").cast(pl.Float64)
+        (pl.col("__g045_r") * pl.col("__g045_c")).alias("gtja_045").cast(pl.Float64)
     ).to_series()
 
 
@@ -224,8 +235,14 @@ def gtja_048(panel: pl.DataFrame) -> pl.Series:
     s2 = sign_(delta(delay(c, 1), 1))
     s3 = sign_(delta(delay(c, 2), 1))
     sgn_sum = s1 + s2 + s3
-    staged = panel.with_columns(sgn_sum.alias("__g048_s"))
-    staged = staged.with_columns(rank(pl.col("__g048_s")).alias("__g048_r"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("volume"),
+        sgn_sum.alias("__g048_s"),
+    )
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("volume"),
+        rank(pl.col("__g048_s")).alias("__g048_r"),
+    )
     expr = pl.col("__g048_r") * sum_(pl.col("volume"), 5) / sum_(pl.col("volume"), 20)
     return staged.select(expr.alias("gtja_048").cast(pl.Float64)).to_series()
 
@@ -370,9 +387,9 @@ def gtja_053(panel: pl.DataFrame) -> pl.Series:
     Category: ``momentum``
     """
     c = pl.col("close")
-    cond = (c > delay(c, 1)).cast(pl.Float64)
+    cond = (c > delay(c, 1)).cast(pl.Int8)
     return panel.select(
-        (sum_(cond, 12) / 12.0 * 100.0).alias("gtja_053").cast(pl.Float64)
+        (sum_(cond, 12) / 12.0 * 100.0).alias("gtja_053")
     ).to_series()
 
 
@@ -396,7 +413,10 @@ def gtja_054(panel: pl.DataFrame) -> pl.Series:
     """
     diff = pl.col("close") - pl.col("open")
     inner = std_(abs_(diff) + diff, 10) + corr(pl.col("close"), pl.col("open"), 10)
-    staged = panel.with_columns(inner.alias("__g054_x"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        inner.alias("__g054_x"),
+    )
     return staged.select(
         (-1.0 * rank(pl.col("__g054_x"))).alias("gtja_054").cast(pl.Float64)
     ).to_series()
@@ -405,7 +425,6 @@ def gtja_054(panel: pl.DataFrame) -> pl.Series:
 # ---------------------------------------------------------------------------
 # gtja_055 — TR-normalised acceleration sum over 20d
 # ---------------------------------------------------------------------------
-
 
 def gtja_055(panel: pl.DataFrame) -> pl.Series:
     """GTJA Alpha #055 — 20d sum of TR-normalised acceleration × max(|H-C-1|, |L-C-1|).
@@ -438,7 +457,7 @@ def gtja_055(panel: pl.DataFrame) -> pl.Series:
     denom = pl.when(cond_a).then(var1).otherwise(pl.when(cond_b).then(var2).otherwise(var3))
     accel = c - delay(c, 1) + (c - o) / 2.0 + delay(c, 1) - delay(o, 1)
     inner = 16.0 * accel / denom * pl.max_horizontal(p1, p2)
-    return panel.select(sum_(inner, 20).alias("gtja_055").cast(pl.Float64)).to_series()
+    return panel.select(sum_(inner, 20).alias("gtja_055")).to_series()
 
 
 # ---------------------------------------------------------------------------
@@ -467,17 +486,20 @@ def gtja_056(panel: pl.DataFrame) -> pl.Series:
     sum_mid = sum_((pl.col("high") + pl.col("low")) / 2.0, 19)
     sum_v = sum_(mean(pl.col("volume"), 40), 19)
     cor = corr(sum_mid, sum_v, 13)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         arm1_inner.alias("__g056_a1"),
         cor.alias("__g056_c"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("__g056_a1")).alias("__g056_r1"),
         rank(pl.col("__g056_c")).alias("__g056_rc"),
     )
-    staged = staged.with_columns(rank(pl.col("__g056_rc") ** 5.0).alias("__g056_r2"))
     return staged.select(
-        (pl.col("__g056_r1") < pl.col("__g056_r2")).cast(pl.Float64).alias("gtja_056")
+        (pl.col("__g056_r1") < rank(pl.col("__g056_rc") ** 5.0))
+        .cast(pl.Float64)
+        .alias("gtja_056")
     ).to_series()
 
 

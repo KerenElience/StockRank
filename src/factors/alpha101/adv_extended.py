@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_alpha101
+from src.factors.registry import FactorEntry, register_alpha101
 
 from ._ops import (
     CS_PART,
@@ -79,7 +79,8 @@ def alpha061(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``adv_extended``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         (pl.col("vwap") - ts_min(pl.col("vwap"), 16)).alias("__a061_diff"),
         ts_corr(pl.col("vwap"), pl.col("adv180"), 18).alias("__a061_corr"),
     )
@@ -108,15 +109,18 @@ def alpha064(panel: pl.DataFrame) -> pl.Series:
     blend1 = pl.col("open") * 0.178404 + pl.col("low") * (1.0 - 0.178404)
     midpoint = (pl.col("high") + pl.col("low")) / 2.0
     blend2 = midpoint * 0.178404 + pl.col("vwap") * (1.0 - 0.178404)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_sum(blend1, 13).alias("__a064_s1"),
         ts_sum(pl.col("adv120"), 13).alias("__a064_s2"),
         (blend2 - blend2.shift(4).over(TS_PART)).alias("__a064_db"),
     )
-    staged2 = staged.with_columns(
-        ts_corr(pl.col("__a064_s1"), pl.col("__a064_s2"), 17).alias("__a064_corr")
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("__a064_db"),
+        ts_corr(pl.col("__a064_s1"), pl.col("__a064_s2"), 17).alias("__a064_corr"),
     )
-    return staged2.select(
+    return staged.select(
         (
             (cs_rank(pl.col("__a064_corr")) < cs_rank(pl.col("__a064_db"))).cast(pl.Float64) * -1.0
         ).alias("alpha064")
@@ -137,15 +141,18 @@ def alpha075(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``adv_extended``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_corr(pl.col("vwap"), pl.col("volume"), 4).alias("__a075_c1"),
         cs_rank(pl.col("low")).alias("__a075_rl"),
         cs_rank(pl.col("adv50")).alias("__a075_ra"),
     )
-    staged2 = staged.with_columns(
-        ts_corr(pl.col("__a075_rl"), pl.col("__a075_ra"), 12).alias("__a075_c2")
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("__a075_c1"),
+        ts_corr(pl.col("__a075_rl"), pl.col("__a075_ra"), 12).alias("__a075_c2"),
     )
-    return staged2.select(
+    return staged.select(
         (cs_rank(pl.col("__a075_c1")) < cs_rank(pl.col("__a075_c2")))
         .cast(pl.Float64)
         .alias("alpha075")

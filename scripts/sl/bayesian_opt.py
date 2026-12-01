@@ -1,222 +1,422 @@
-"""Path 6 — Bayesian hyperparameter optimization on pruned (post-SHAP) panel.
-
-Two-stage:
-  1. Drop the 119 features with mean(|SHAP|) < 1e-6 (per Path 4 audit) →
-     panel goes from 345 to ~226 features. Saves as feature_panel_clean_pruned.parquet.
-  2. Optuna 50-trial Bayesian opt on (num_leaves, lr, min_data_in_leaf,
-     feature_fraction, bagging_fraction, lambda_l1, lambda_l2) using VAL_EFF
-     primary as objective. Each trial = 1 LightGBM training (~50s).
-  3. Pick top-3 trial configs, train each × 3 seeds = 9 final runs.
-  4. Ensemble + eval on H1/H2.
-
-Output: runs/sl_path6/ — same structure as sl_path4 (per-run results.json,
-ensemble.json, predictions.parquet, RESULTS.md).
-"""
+"""Bayesian hyper-parameter search for lgb / cat / xgb with expanding purged folds."""
 from __future__ import annotations
 
 import argparse
-import datetime as dt
+import gc
 import json
 import logging
 import subprocess
 import sys
 import time
+from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
+from typing import Any
 
-import lightgbm as lgb
 import numpy as np
 import optuna
 import polars as pl
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from eval import H1, H2, evaluate
-from lgb_train import _load_features_universe, TRAIN_EFF, VAL_EFF
-
+from eval import daily_rank_ic, ic_summary
+from model_adapters import MODEL_CHOICES, ModelAdapter, build_adapter
+from train_common import (TRAIN_EFF, Split, load_column_config, load_slice,
+                          run_experiment)
 
 logger = logging.getLogger(__name__)
 
 
-def prune_panel(bundle: Path, drop_list: list[str], in_panel: str, out_panel: str) -> Path:
-    """Read clean panel, drop the SHAP-zero features, write pruned panel."""
-    in_path = bundle / in_panel
-    out_path = bundle / out_panel
-    if out_path.exists():
-        logger.info("pruned panel already exists: %s", out_path)
-        return out_path
-    df = pl.read_parquet(in_path)
-    keep = [c for c in df.columns if c not in drop_list]
-    pruned = df.select(keep)
-    pruned.write_parquet(out_path, compression="zstd", compression_level=9)
-    logger.info("pruned %s: %d → %d cols (%.1f MB)",
-                out_panel, len(df.columns), len(keep), out_path.stat().st_size / 1e6)
-    return out_path
+@dataclass(frozen=True)
+class Fold:
+    year: int
+    train: slice
+    valid: slice
+
+class ExpandingFolds:
+    def __init__(self, dates: pl.Series, val_years: list[int], purge_days: int):
+        if not dates.is_sorted():
+            raise ValueError("面板必须按 trade_date 升序排列")
+        self.n_rows = dates.len()
+        self.day_starts = self._day_starts(dates)
+        self.years = dates.gather(self.day_starts).dt.year().to_numpy()
+        self.val_years = sorted(val_years)
+        self.purge_days = purge_days
+
+    @staticmethod
+    def _day_starts(dates: pl.Series) -> np.ndarray:
+        values = dates.to_numpy()
+        changed = np.r_[True, values[1:] != values[:-1]]
+        return np.flatnonzero(changed)
+
+    def plan(self) -> list[Fold]:
+        folds = []
+        for year in self.val_years:
+            hit = np.flatnonzero(self.years == year)
+            if hit.size == 0:
+                logger.warning("%d 年在训练窗口内没有数据，跳过", year)
+                continue
+            first, last = int(hit[0]), int(hit[-1]) + 1
+            valid_start = int(self.day_starts[first])
+            valid_end = int(self.day_starts[last]) if last < self.day_starts.size else self.n_rows
+            train_end = int(self.day_starts[max(0, first - self.purge_days)])
+            if train_end <= 0:
+                raise ValueError(f"{year} 折在 purge 后没有训练数据，请缩短 purge 或前移 val 年份")
+            folds.append(Fold(year=year,
+                              train=slice(0, train_end),
+                              valid=slice(valid_start, valid_end)))
+        if not folds:
+            raise ValueError("没有任何可用折")
+        return folds
+
+
+@dataclass
+class CVDataset:
+    split: Split
+    folds: list[Fold]
+    train_pools: dict[int, Any] = field(default_factory=dict)
+    valid_pools: dict[int, Any] = field(default_factory=dict)
+
+    @property
+    def x(self) -> np.ndarray | None:
+        return self.split.x
+
+    @property
+    def y(self) -> np.ndarray | None:
+        return self.split.y
+
+    @property
+    def dates(self) -> pl.Series:
+        return self.split.key["trade_date"]
+
+    def release(self) -> None:
+        self.train_pools.clear()
+        self.valid_pools.clear()
+        self.split.release()
+        gc.collect()
+
+
+class FoldTrial:
+    """把每折的训练步数映射到该 trial 的全局 step 轴。"""
+
+    def __init__(self, trial: optuna.Trial, fold_index: int, rounds: int):
+        self._trial = trial
+        self._offset = fold_index * rounds
+
+    def report(self, value: float, step: int) -> None:
+        self._trial.report(value, step + self._offset)
+
+    def should_prune(self) -> bool:
+        return self._trial.should_prune()
+
+    def __getattr__(self, name: str):
+        return getattr(self._trial, name)
+
+
+class FoldObjective:
+    def __init__(self, adapter: ModelAdapter, dataset: CVDataset,
+                 rounds: int, early_stopping: int):
+        self.adapter = adapter
+        self.dataset = dataset
+        self.rounds = rounds
+        self.early_stopping = early_stopping
+
+    def __call__(self, trial: optuna.Trial) -> float:
+        params = self.adapter.suggest_params(trial)
+        fold_ics: list[pl.Series] = []
+        best_iters: list[int] = []
+
+        for index, fold in enumerate(self.dataset.folds):
+            result = self.adapter.fit(params,
+                                      self.dataset.train_pools[fold.year],
+                                      self.dataset.valid_pools[fold.year],
+                                      self.rounds, self.early_stopping,
+                                      FoldTrial(trial, index, self.rounds))
+            pred = self.adapter.predict(result.model, self.dataset.x[fold.valid])
+            frame = pl.DataFrame({
+                "trade_date": self.dataset.dates.slice(fold.valid.start,
+                                                       fold.valid.stop - fold.valid.start),
+                "score": pred,
+                "target": self.dataset.y[fold.valid],
+            })
+            fold_ics.append(daily_rank_ic(frame, pred_col="score",
+                                          target_col="target", date_col="trade_date"))
+            best_iters.append(result.best_iter)
+
+        summary = ic_summary(pl.concat(fold_ics))
+        value = summary["ICIR"]
+        if not np.isfinite(value):
+            value = -1.0
+
+        trial.set_user_attr("params", params)
+        trial.set_user_attr("icir", float(value))
+        trial.set_user_attr("fold_ic", [float(s.mean()) for s in fold_ics])
+        trial.set_user_attr("best_iteration", int(np.median(best_iters)))
+        logger.info("trial %d: ICIR=%.4f fold_IC=%s best_iter=%s",
+                    trial.number, value,
+                    [round(float(s.mean()), 4) for s in fold_ics], best_iters)
+        return float(-value)
+
+
+class TrialRecorder:
+    def __init__(self, out_root: Path):
+        self.out_root = Path(out_root)
+        self.out_root.mkdir(parents=True, exist_ok=True)
+        self.jsonl_path = self.out_root / "trials.jsonl"
+        self.json_path = self.out_root / "trials.json"
+        self.csv_path = self.out_root / "trials.csv"
+        self.best_path = self.out_root / "best_params.json"
+
+    def __call__(self, study: optuna.Study, trial: optuna.trial.FrozenTrial) -> None:
+        self.flush(study)
+
+    @staticmethod
+    def to_record(trial: optuna.trial.FrozenTrial) -> dict:
+        return {
+            "number": trial.number,
+            "state": trial.state.name,
+            "value": trial.value,
+            "icir": trial.user_attrs.get("icir"),
+            "params": trial.user_attrs.get("params"),
+            "fold_ic": trial.user_attrs.get("fold_ic"),
+            "best_iteration": trial.user_attrs.get("best_iteration"),
+            "complete_at": str(trial.datetime_complete) if trial.datetime_complete else None,
+        }
+
+    def write(self, path: Path, text: str) -> None:
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        tmp.replace(path)
+
+    def flush(self, study: optuna.Study) -> None:
+        records = [self.to_record(t) for t in study.trials]
+        self.write(self.jsonl_path,
+                   "".join(json.dumps(r, default=str) + "\n" for r in records))
+        self.write(self.json_path, json.dumps(records, indent=2, default=str))
+
+        tmp = self.csv_path.with_name(self.csv_path.name + ".tmp")
+        study.trials_dataframe().to_csv(tmp, index=False)
+        tmp.replace(self.csv_path)
+
+        complete = [r for r in records
+                    if r["state"] == "COMPLETE" and r["value"] is not None and r["params"]]
+        if complete:
+            best = min(complete, key=lambda r: r["value"])
+            self.write(self.best_path, json.dumps(best["params"], indent=2, default=str))
+
+
+class BayesianOptimizer:
+    def __init__(self, args: argparse.Namespace, argv: list[str]):
+        self.args = args
+        self.argv = argv
+        self.adapter = build_adapter(args.model, args)
+        self.dataset: CVDataset | None = None
+        self.out_root = args.out_root / args.model
+        self.recorder = TrialRecorder(self.out_root)
+
+    @property
+    def target_col(self) -> str:
+        return self.args.target_col or "gaussian_rank5"
+
+    @property
+    def study_name(self) -> str:
+        return self.args.study_name or f"bayes_{self.args.model}"
+
+    def prepare(self) -> None:
+        cfg = load_column_config(self.args.column_config)
+        start_time, end_time = TRAIN_EFF
+        split = load_slice(self.args.factor_panel, self.args.extra_panel,
+                           start_time, end_time,
+                           label=self.args.target, label_col=self.target_col,
+                           cfg=cfg, drop_null_label=True)
+        purge_days = self.args.purge_days or 2 * self.args.hold_days
+        folds = ExpandingFolds(split.key["trade_date"], self.args.val_years,
+                               purge_days).plan()
+        logger.info("expanding folds: %s (purge %d 交易日)",
+                    [(f.year, f.train.stop, f.valid.stop - f.valid.start) for f in folds],
+                    purge_days)
+
+        dataset = CVDataset(split=split, folds=folds)
+        self.feature = split.feature
+        for fold in reversed(folds):
+            train_pool = self.adapter.build_train_pool(dataset.x[fold.train],
+                                                       dataset.y[fold.train],
+                                                       self.feature)
+            dataset.train_pools[fold.year] = train_pool
+            dataset.valid_pools[fold.year] = self.adapter.build_valid_pool(
+                dataset.x[fold.valid], dataset.y[fold.valid], train_pool,
+                self.feature)
+        self.dataset = dataset
+
+    def build_study(self) -> optuna.Study:
+        return optuna.create_study(
+            study_name=self.study_name,
+            direction="minimize",
+            sampler=optuna.samplers.TPESampler(seed=self.args.seed),
+            pruner=optuna.pruners.MedianPruner(n_startup_trials=10, n_warmup_steps=10),
+            storage=self.args.storage,
+            load_if_exists=True,
+        )
+
+    def optimize(self) -> optuna.Study:
+        study = self.build_study()
+        self.recorder.flush(study)
+        objective = FoldObjective(self.adapter, self.dataset,
+                                  self.args.search_rounds,
+                                  self.args.search_early_stopping)
+        logger.info("start %s search: %d trials, storage=%s",
+                    self.adapter.name, self.args.n_trials, self.args.storage)
+        t0 = time.time()
+        study.optimize(objective, n_trials=self.args.n_trials,
+                       callbacks=[self.recorder])
+        logger.info("search done in %.1f min; best ICIR=%.4f",
+                    (time.time() - t0) / 60, -study.best_value)
+        return study
+
+    def complete_trials(self, study: optuna.Study) -> list[optuna.trial.FrozenTrial]:
+        trials = [t for t in study.trials
+                  if t.state == optuna.trial.TrialState.COMPLETE]
+        trials.sort(key=lambda t: t.value)
+        return trials
+
+    def resolve_rounds(self, top: list[optuna.trial.FrozenTrial]) -> int:
+        if self.args.final_rounds > 0:
+            return self.args.final_rounds
+        iters = [int(t.user_attrs.get("best_iteration", 0)) for t in top]
+        iters = [value for value in iters if value > 0]
+        if not iters:
+            return self.args.search_rounds
+        return int(np.clip(np.median(iters), 100, self.args.search_rounds))
+
+    def final_args(self, out: Path) -> argparse.Namespace:
+        return argparse.Namespace(
+            factor_panel=self.args.factor_panel,
+            extra_panel=self.args.extra_panel,
+            target=self.args.target,
+            target_col=self.args.target_col,
+            column_config=self.args.column_config,
+            hold_days=self.args.hold_days,
+            out=out,
+            train_start=None,
+            train_end=None,
+            val_start=None,
+            val_end=None,
+            num_iterations=self.args.final_rounds,
+            early_stopping_rounds=self.args.final_early_stopping,
+            n_jobs=self.args.n_jobs,
+            seed=self.args.seed,
+        )
+
+    def train_final(self, study: optuna.Study) -> None:
+        top = self.complete_trials(study)[: self.args.top_k]
+        if not top:
+            logger.warning("没有完成的 trial，跳过最终训练")
+            return
+        rounds = self.resolve_rounds(top)
+        logger.info("final runs: %d configs x %d seeds, rounds=%d",
+                    len(top), len(self.args.final_seeds), rounds)
+
+        for rank, trial in enumerate(top, start=1):
+            base = trial.user_attrs.get("params")
+            if base is None:
+                logger.warning("trial %d 缺少 params 记录，跳过", trial.number)
+                continue
+            for seed in self.args.final_seeds:
+                out = self.out_root / f"opt{rank}_seed{seed}"
+                if (out / "results.json").exists():
+                    logger.info("[skip] %s", out.name)
+                    continue
+                params = self.adapter.apply_runtime(
+                    self.adapter.with_seed(base, seed))
+                train_fn = partial(self.adapter.fit_split, params=params,
+                                   rounds=rounds,
+                                   early_stopping=self.args.final_early_stopping)
+                logger.info("[BEGIN] %s (CV ICIR=%.4f)", out.name,
+                            trial.user_attrs.get("icir", -trial.value))
+                run_experiment(self.final_args(out), params, train_fn,
+                               self.adapter.predict, self.adapter.model_file)
+
+    def search_only(self) -> None:
+        self.prepare()
+        study = self.optimize()
+        self.recorder.flush(study)
+        self.dataset.release()
+        self.dataset = None
+        logger.info("search artifacts -> %s", self.out_root)
+
+    def load_study(self) -> optuna.Study:
+        return optuna.load_study(study_name=self.study_name, storage=self.args.storage)
+
+    def spawn_stage(self, stage: str) -> None:
+        cmd = [sys.executable, str(Path(__file__).resolve())] + self.argv + ["--stage", stage]
+        logger.info("launch %s stage in a fresh process", stage)
+        rc = subprocess.run(cmd, cwd=Path.cwd()).returncode
+        if rc != 0:
+            raise SystemExit(rc)
+
+    def run(self) -> None:
+        if self.args.stage == "search":
+            self.search_only()
+            return
+        if self.args.stage == "final":
+            self.train_final(self.load_study())
+            logger.info("all done -> %s", self.out_root)
+            return
+        self.spawn_stage("search")
+        self.train_final(self.load_study())
+        logger.info("all done -> %s", self.out_root)
+
+
+def ensure_storage(path: str | None) -> None:
+    if path and path.startswith("sqlite:///"):
+        Path(path[len("sqlite:///"):]).parent.mkdir(parents=True, exist_ok=True)
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True, choices=MODEL_CHOICES)
+    ap.add_argument("--stage", default="all", choices=("all", "search", "final"))
+    ap.add_argument("--factor-panel", default="data/factors/cleanpanel_by_year", type=Path)
+    ap.add_argument("--extra-panel", default=None, type=Path)
+    ap.add_argument("--target", required=True, type=Path)
+    ap.add_argument("--target-col", default=None, type=str)
+    ap.add_argument("--column-config", default=None, type=Path)
+    ap.add_argument("--hold-days", default=10, type=int, choices=[3, 5, 10, 15, 20])
+    ap.add_argument("--val-years", nargs="+", type=int, default=[2019, 2020, 2021, 2022])
+    ap.add_argument("--purge-days", default=None, type=int,
+                    help="验证块之前剔除的交易日数，默认 2 × hold_days")
+    ap.add_argument("--n-trials", default=60, type=int)
+    ap.add_argument("--search-rounds", default=500, type=int)
+    ap.add_argument("--search-early-stopping", default=30, type=int)
+    ap.add_argument("--pruning-interval", default=10, type=int)
+    ap.add_argument("--top-k", default=5, type=int)
+    ap.add_argument("--final-seeds", nargs="+", type=int, default=[42, 43, 44])
+    ap.add_argument("--final-rounds", default=0, type=int,
+                    help="0 表示取 top-k 的 best_iteration 中位数")
+    ap.add_argument("--final-early-stopping", default=0, type=int)
+    ap.add_argument("--out-root", default=Path("runs/opt"), type=Path)
+    ap.add_argument("--storage", default="sqlite:///runs/opt/bayes.db")
+    ap.add_argument("--study-name", default=None)
+    ap.add_argument("--max-bin", default=None, type=int)
+    ap.add_argument("--n-jobs", default=-1, type=int)
+    ap.add_argument("--cuda", action="store_true",
+                    help="使用 CUDA 训练（模型/环境需支持）")
+    ap.add_argument("--gpu-use-dp", action="store_true",
+                    help="LightGBM CUDA 双精度 (gpu_use_dp)")
+    ap.add_argument("--seed", default=42, type=int)
+    return ap.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", force=True)
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s [%(levelname)s] %(message)s",
+                        force=True)
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--bundle", default="data/p3_4070", type=Path)
-    ap.add_argument("--in-panel", default="feature_panel_clean.parquet")
-    ap.add_argument("--out-panel", default="feature_panel_clean_pruned.parquet")
-    ap.add_argument("--drop-candidates", default=Path("runs/sl_path4/feature_audit_drop_candidates.json"),
-                    type=Path)
-    ap.add_argument("--out-root", default=Path("runs/sl_path6"), type=Path)
-    ap.add_argument("--n-trials", type=int, default=50)
-    ap.add_argument("--top-k-configs", type=int, default=3)
-    ap.add_argument("--final-seeds", nargs="+", type=int, default=[42, 43, 44])
-    ap.add_argument("--num-iterations", type=int, default=2000)
-    ap.add_argument("--early-stopping-rounds", type=int, default=50)
-    args = ap.parse_args(argv)
-
-    args.out_root.mkdir(parents=True, exist_ok=True)
-
-    # 1. Build pruned panel
-    drop_list = [d["feature"] for d in json.loads(args.drop_candidates.read_text())]
-    logger.info("dropping %d SHAP-zero features", len(drop_list))
-    pruned_panel_name = args.out_panel
-    prune_panel(args.bundle, drop_list, args.in_panel, pruned_panel_name)
-
-    # 2. Load training data ONCE for optuna trials (fast iteration)
-    t0 = time.time()
-    feat_df, feature_cols = _load_features_universe(args.bundle, pruned_panel_name)
-    target_y = pl.read_parquet(args.bundle / "target_y.parquet")
-    df = feat_df.join(target_y, on=["trade_date", "ts_code"], how="inner")
-
-    train_df = df.filter((pl.col("trade_date") >= TRAIN_EFF[0]) & (pl.col("trade_date") <= TRAIN_EFF[1]))
-    val_df = df.filter((pl.col("trade_date") >= VAL_EFF[0]) & (pl.col("trade_date") <= VAL_EFF[1]))
-
-    X_train = train_df.select(feature_cols).to_numpy().astype(np.float32)
-    y_train = train_df["y"].to_numpy().astype(np.float32)
-    X_val = val_df.select(feature_cols).to_numpy().astype(np.float32)
-    y_val = val_df["y"].to_numpy().astype(np.float32)
-    logger.info("loaded data: train=%d val=%d feat=%d (%.1fs)",
-                len(X_train), len(X_val), len(feature_cols), time.time() - t0)
-
-    # 3. Cache realized + market for primary metric eval
-    realized = pl.read_parquet(args.bundle / "realized_returns.parquet").select(
-        ["trade_date", "ts_code", "pct_chg_t_plus_1"]
-    )
-    market = pl.read_parquet(args.bundle / "market_returns.parquet").select(
-        ["trade_date", "eq_weight_pct_chg_t_plus_1"]
-    )
-
-    val_keys = val_df.select(["trade_date", "ts_code"])
-
-    # 4. Optuna objective: train LightGBM with sampled params, eval primary on VAL_EFF
-    # feature_pre_filter=False so optuna can sample different min_data_in_leaf
-    # across trials without LightGBM complaining about cached pre-filter.
-    common_ds_params = {"feature_pre_filter": False}
-    train_ds_master = lgb.Dataset(X_train, label=y_train, feature_name=feature_cols,
-                                   free_raw_data=False, params=common_ds_params)
-    val_ds_master = lgb.Dataset(X_val, label=y_val, feature_name=feature_cols,
-                                 reference=train_ds_master, free_raw_data=False,
-                                 params=common_ds_params)
-
-    def objective(trial: optuna.Trial) -> float:
-        params = {
-            "objective": "regression_l2",
-            "metric": "l2",
-            "num_leaves": trial.suggest_int("num_leaves", 15, 255),
-            "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.1, log=True),
-            "min_data_in_leaf": trial.suggest_int("min_data_in_leaf", 20, 500),
-            "feature_fraction": trial.suggest_float("feature_fraction", 0.5, 1.0),
-            "bagging_fraction": trial.suggest_float("bagging_fraction", 0.5, 1.0),
-            "bagging_freq": 5,
-            "lambda_l1": trial.suggest_float("lambda_l1", 1e-6, 10.0, log=True),
-            "lambda_l2": trial.suggest_float("lambda_l2", 1e-6, 10.0, log=True),
-            "verbosity": -1,
-            "seed": 42,
-            "n_jobs": -1,
-        }
-        model = lgb.train(
-            params, train_ds_master,
-            num_boost_round=args.num_iterations,
-            valid_sets=[val_ds_master],
-            valid_names=["val"],
-            callbacks=[lgb.early_stopping(stopping_rounds=args.early_stopping_rounds, verbose=False)],
-        )
-        # Score = VAL_EFF primary metric
-        pred = model.predict(X_val, num_iteration=model.best_iteration).astype(np.float32)
-        pred_df = val_keys.with_columns(pl.Series("score", pred))
-        eval_d = evaluate(pred_df, target_y, realized, market, VAL_EFF)
-        primary = eval_d["primary_mean_top50_proximity_excess"]
-        trial.set_user_attr("best_iteration", model.best_iteration)
-        trial.set_user_attr("h1_primary", evaluate(pred_df, target_y, realized, market, H1)["primary_mean_top50_proximity_excess"])
-        return primary
-
-    study = optuna.create_study(
-        direction="maximize",
-        sampler=optuna.samplers.TPESampler(seed=42),
-        study_name="path6_bayesian",
-    )
-    logger.info("starting optuna: %d trials", args.n_trials)
-    t1 = time.time()
-    study.optimize(objective, n_trials=args.n_trials, show_progress_bar=False)
-    logger.info("optuna done in %.0fs; best VAL primary=%.6f, params=%s",
-                time.time() - t1, study.best_value, study.best_params)
-
-    # 5. Save trial history
-    trials_summary = []
-    for t in study.trials:
-        if t.state == optuna.trial.TrialState.COMPLETE:
-            trials_summary.append({
-                "number": t.number,
-                "params": t.params,
-                "val_primary": t.value,
-                "h1_primary": t.user_attrs.get("h1_primary"),
-                "best_iteration": t.user_attrs.get("best_iteration"),
-            })
-    trials_summary.sort(key=lambda x: -x["val_primary"])
-    (args.out_root / "trials.json").write_text(json.dumps(trials_summary, indent=2))
-    logger.info("wrote %s with %d completed trials", args.out_root / "trials.json", len(trials_summary))
-
-    # 6. Top-K configs by VAL primary, train each × seeds for ensemble
-    top_configs = trials_summary[: args.top_k_configs]
-    logger.info("top-%d configs by VAL primary:", args.top_k_configs)
-    for i, c in enumerate(top_configs):
-        logger.info("  rank %d: VAL=%.6f  H1=%.6f  params=%s",
-                    i + 1, c["val_primary"], c["h1_primary"] or 0, c["params"])
-
-    py = sys.executable
-    train_script = Path(__file__).resolve().parent / "path1_train.py"
-
-    n_ok = n_fail = 0
-    for cfg_rank, cfg in enumerate(top_configs):
-        for seed in args.final_seeds:
-            run_name = f"opt{cfg_rank+1}_seed{seed}"
-            out_dir = args.out_root / run_name
-            if (out_dir / "results.json").exists():
-                logger.info("[skip] %s", run_name)
-                continue
-            logger.info("[BEGIN] %s", run_name)
-            cmd = [
-                py, str(train_script),
-                "--bundle", str(args.bundle),
-                "--feature-panel", pruned_panel_name,
-                "--out", str(out_dir),
-                "--seed", str(seed),
-                "--num-leaves", str(cfg["params"]["num_leaves"]),
-                "--learning-rate", str(cfg["params"]["learning_rate"]),
-                "--min-data-in-leaf", str(cfg["params"]["min_data_in_leaf"]),
-                "--feature-fraction", str(cfg["params"]["feature_fraction"]),
-                "--bagging-fraction", str(cfg["params"]["bagging_fraction"]),
-                "--lambda-l1", str(cfg["params"]["lambda_l1"]),
-                "--lambda-l2", str(cfg["params"]["lambda_l2"]),
-                "--num-iterations", str(args.num_iterations),
-                "--early-stopping-rounds", str(args.early_stopping_rounds),
-            ]
-            rc = subprocess.run(cmd, cwd=Path.cwd()).returncode
-            if rc == 0:
-                n_ok += 1
-            else:
-                n_fail += 1
-                logger.error("FAIL %s rc=%d", run_name, rc)
-
-    logger.info("final runs: ok=%d fail=%d", n_ok, n_fail)
-    return 0 if n_fail == 0 else 1
+    raw = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(raw)
+    ensure_storage(args.storage)
+    BayesianOptimizer(args, raw).run()
+    return 0
 
 
 if __name__ == "__main__":

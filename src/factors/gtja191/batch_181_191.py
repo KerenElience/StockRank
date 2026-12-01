@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_gtja191
+from src.factors.registry import FactorEntry, register_gtja191
 
 from ._ops import (
     corr,
@@ -62,14 +62,25 @@ def gtja_181(panel: pl.DataFrame) -> pl.Series:
     Direction: ``normal``. Quality flag: ``1`` (errata + degraded data).
     """
     ret = pl.col("close") / delay(pl.col("close"), 1) - 1.0
-    df = panel.with_columns(ret.alias("__ret"))
-    bench = pl.col("__ret").mean().over("trade_date")
-    df = df.with_columns(bench.alias("__bench"))
-    df = df.with_columns(
-        [
-            (pl.col("__ret") - mean(pl.col("__ret"), 20)).alias("__centered"),
-            (pl.col("__bench") - mean(pl.col("__bench"), 20)).alias("__bcent"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        ret.alias("__ret"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.when(pl.col("__ret").is_finite())
+        .then(pl.col("__ret"))
+        .otherwise(None)
+        .alias("__ret"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__ret"),
+        pl.col("__ret").mean().over("trade_date").alias("__bench"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        (pl.col("__ret") - mean(pl.col("__ret"), 20)).alias("__centered"),
+        (pl.col("__bench") - mean(pl.col("__bench"), 20)).alias("__bcent"),
     )
     num = sum_(pl.col("__centered") - pl.col("__bcent").pow(2), 20)
     den = sum_(pl.col("__bcent").pow(3), 20)
@@ -109,11 +120,11 @@ def gtja_182(panel: pl.DataFrame) -> pl.Series:
 
     Direction: ``normal``. Quality flag: ``0``.
     """
-    df = panel.with_columns(
-        [
-            pl.col("close").mean().over("trade_date").alias("__bc"),
-            pl.col("open").mean().over("trade_date").alias("__bo"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("close"), pl.col("open"),
+        pl.col("close").mean().over("trade_date").alias("__bc"),
+        pl.col("open").mean().over("trade_date").alias("__bo"),
     )
     bench_up = pl.col("__bc") > pl.col("__bo")
     stock_up = pl.col("close") > pl.col("open")
@@ -175,18 +186,19 @@ register_gtja191(
 
 def gtja_184(panel: pl.DataFrame) -> pl.Series:
     """GTJA #184 — RANK(CORR(DELAY(O-C,1), C, 200)) + RANK(O-C)."""
-    df = panel.with_columns(
-        [
-            delay(pl.col("open") - pl.col("close"), 1).alias("__d"),
-            (pl.col("open") - pl.col("close")).alias("__oc"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("close"),
+        delay(pl.col("open") - pl.col("close"), 1).alias("__d"),
+        (pl.col("open") - pl.col("close")).alias("__oc"),
     )
-    df = df.with_columns(corr(pl.col("__d"), pl.col("close"), 200).alias("__c"))
-    df = df.with_columns(
-        [
-            rank(pl.col("__c")).alias("__r1"),
-            rank(pl.col("__oc")).alias("__r2"),
-        ]
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__oc"),
+        corr(pl.col("__d"), pl.col("close"), 200).alias("__c"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        rank(pl.col("__c")).alias("__r1"),
+        rank(pl.col("__oc")).alias("__r2"),
     )
     return df.select((pl.col("__r1") + pl.col("__r2")).alias("gtja_184")).to_series()
 
@@ -210,7 +222,10 @@ register_gtja191(
 def gtja_185(panel: pl.DataFrame) -> pl.Series:
     """GTJA #185 — RANK(-1 * (1 - O/C)^2). Squared open-close gap, ranked."""
     inner = -1.0 * (1.0 - pl.col("open") / pl.col("close")).pow(2)
-    df = panel.with_columns(inner.alias("__i"))
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        inner.alias("__i"),
+    )
     return df.select(rank(pl.col("__i")).alias("gtja_185")).to_series()
 
 
@@ -349,8 +364,12 @@ def gtja_190(panel: pl.DataFrame) -> pl.Series:
     pc19 = delay(pl.col("close"), 19)
     p1 = pl.col("close") / pc - 1.0
     p2 = (pl.col("close") / pc19).pow(1.0 / 20.0) - 1.0
-    df = panel.with_columns([p1.alias("__p1"), p2.alias("__p2")])
-    df = df.with_columns(((pl.col("__p1") - pl.col("__p2")).pow(2)).alias("__sq"))
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        p1.alias("__p1"),
+        p2.alias("__p2"),
+        (p1 - p2).pow(2).alias("__sq"),
+    )
     cond_gt = pl.col("__p1") > pl.col("__p2")
     cond_lt = pl.col("__p1") < pl.col("__p2")
     sumif_lt = sumif(pl.col("__sq"), 20, cond_lt)

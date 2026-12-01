@@ -27,7 +27,7 @@ import shap
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from lgb_train import VAL_EFF
+from train_common import VAL_EFF
 
 
 logger = logging.getLogger(__name__)
@@ -165,7 +165,7 @@ def main(argv: list[str] | None = None) -> int:
         "",
         f"**Date**: {dt.date.today().isoformat()}",
         f"**Best single model**: `{best_run.name}` (VAL primary {best_score:.6f})",
-        f"**SHAP sample**: {len(X_sample)} rows from VAL_EFF (2025-Q1/H1)",
+        f"**SHAP sample**: {len(X_sample)} rows from VAL_EFF ({VAL_EFF[0]} ~ {VAL_EFF[1]})",
         "",
         "## Top-30 features by mean(|SHAP|)",
         "",

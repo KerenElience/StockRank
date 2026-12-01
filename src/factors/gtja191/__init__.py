@@ -4,7 +4,7 @@ Each factor is implemented in a ``batch_NNN_MMM`` submodule, and
 **self-registers** at import time by calling
 ``register_gtja191(FactorEntry(...))`` at module bottom. Importing
 this package triggers all batch modules to be imported, which
-populates ``aurumq_rl.factors.registry.GTJA191_REGISTRY`` for
+populates ``src.factors.registry.GTJA191_REGISTRY`` for
 downstream consumers.
 
 Quality flags
@@ -20,7 +20,7 @@ cross-section mean of close as a CSI300 proxy, matching Daic115.
 Production wiring to the real CSI300 OHLC is a Phase D task.
 """
 
-from aurumq_rl.factors.registry import GTJA191_REGISTRY as REGISTRY
+from src.factors.registry import GTJA191_REGISTRY as REGISTRY
 
 # G191A batches (gtja_001 .. gtja_100)
 # G191B batches (gtja_101 .. gtja_191)

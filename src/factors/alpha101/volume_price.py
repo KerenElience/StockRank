@@ -12,7 +12,7 @@ Most volume-price alphas mix time-series (per-stock) and cross-sectional
 (``stock_code`` for TS, ``trade_date`` for CS) inside a single expression
 when one is computed from another, so we materialise intermediate
 columns into the panel before applying the next layer. The pattern
-mirrors :mod:`aurumq_rl.factors.alpha101.volatility`.
+mirrors :mod:`src.factors.alpha101.volatility`.
 
 A few helper operators required by this module are defined locally as
 (legacy comment removed: _local_ ops have all been folded into _ops.py)
@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_alpha101
+from src.factors.registry import FactorEntry, register_alpha101
 
 from ._ops import (
     TS_PART,
@@ -84,12 +84,15 @@ def alpha002(panel: pl.DataFrame) -> pl.Series:
     # Polars cannot compose a CS ``.over(trade_date)`` on top of a TS
     # ``.over(stock_code)`` inside a single expression — every level of
     # ``over`` after the first silently nulls out the result.
-    staged_ts = panel.with_columns(
+    staged_ts = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         delta(log_(pl.col("volume")), 2).alias("__a002_dlogv"),
+        ((pl.col("close") - pl.col("open")) / pl.col("open")).alias("__a002_ret"),
     )
-    staged = staged_ts.with_columns(
+    staged = staged_ts.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a002_dlogv")).alias("__a002_rv"),
-        cs_rank((pl.col("close") - pl.col("open")) / pl.col("open")).alias("__a002_rret"),
+        cs_rank(pl.col("__a002_ret")).alias("__a002_rret"),
     )
     return staged.select(
         (-1.0 * ts_corr(pl.col("__a002_rv"), pl.col("__a002_rret"), 6)).alias("alpha002")
@@ -116,7 +119,8 @@ def alpha003(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("open")).alias("__a003_ro"),
         cs_rank(pl.col("volume")).alias("__a003_rv"),
     )
@@ -150,7 +154,10 @@ def alpha005(panel: pl.DataFrame) -> pl.Series:
     """
     inner1 = pl.col("open") - ts_sum(pl.col("vwap"), 10) / 10.0
     inner2 = pl.col("close") - pl.col("vwap")
-    staged = panel.with_columns(inner1.alias("__a005_inner1"), inner2.alias("__a005_inner2"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        inner1.alias("__a005_inner1"), inner2.alias("__a005_inner2"),
+    )
     return staged.select(
         (cs_rank(pl.col("__a005_inner1")) * (-1.0 * cs_rank(pl.col("__a005_inner2")).abs())).alias(
             "alpha005"
@@ -230,12 +237,14 @@ def alpha013(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged1 = panel.with_columns(
+    staged1 = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("close")).alias("__a013_rc"),
         cs_rank(pl.col("volume")).alias("__a013_rv"),
     )
-    staged2 = staged1.with_columns(
-        ts_cov(pl.col("__a013_rc"), pl.col("__a013_rv"), 5).alias("__a013_cov")
+    staged2 = staged1.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        ts_cov(pl.col("__a013_rc"), pl.col("__a013_rv"), 5).alias("__a013_cov"),
     )
     return staged2.select((-1.0 * cs_rank(pl.col("__a013_cov"))).alias("alpha013")).to_series()
 
@@ -262,7 +271,9 @@ def alpha014(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("open"), pl.col("volume"),
         delta(pl.col("returns"), 3).alias("__a014_dret"),
     )
     return staged.select(
@@ -294,17 +305,20 @@ def alpha015(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged1 = panel.with_columns(
+    staged1 = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("high")).alias("__a015_rh"),
         cs_rank(pl.col("volume")).alias("__a015_rv"),
     )
-    staged2 = staged1.with_columns(
+    staged2 = staged1.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_corr(pl.col("__a015_rh"), pl.col("__a015_rv"), 3)
         .fill_nan(0.0)
         .fill_null(0.0)
-        .alias("__a015_corr")
+        .alias("__a015_corr"),
     )
-    staged3 = staged2.with_columns(
+    staged3 = staged2.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a015_corr")).alias("__a015_rcorr"),
     )
     return staged3.select(
@@ -336,7 +350,8 @@ def alpha022(panel: pl.DataFrame) -> pl.Series:
     """
     corr5 = ts_corr(pl.col("high"), pl.col("volume"), 5)
     delta_corr = (corr5 - corr5.shift(5)).over(TS_PART)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         delta_corr.alias("__a022_dcorr"),
         ts_std(pl.col("close"), 20).alias("__a022_std"),
     )
@@ -372,7 +387,10 @@ def alpha025(panel: pl.DataFrame) -> pl.Series:
         * pl.col("vwap")
         * (pl.col("high") - pl.col("close"))
     )
-    staged = panel.with_columns(inner.alias("__a025_inner"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        inner.alias("__a025_inner"),
+    )
     return staged.select(cs_rank(pl.col("__a025_inner")).alias("alpha025")).to_series()
 
 
@@ -396,7 +414,8 @@ def alpha026(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_rank(pl.col("volume"), 5).alias("__a026_rv"),
         ts_rank(pl.col("high"), 5).alias("__a026_rh"),
     )
@@ -430,7 +449,10 @@ def alpha028(panel: pl.DataFrame) -> pl.Series:
         + (pl.col("high") + pl.col("low")) / 2.0
         - pl.col("close")
     )
-    staged = panel.with_columns(inner.alias("__a028_inner"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        inner.alias("__a028_inner"),
+    )
     return staged.select(cs_scale(pl.col("__a028_inner")).alias("alpha028")).to_series()
 
 
@@ -517,7 +539,10 @@ def alpha044(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(cs_rank(pl.col("volume")).alias("__a044_rv"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("high"),
+        cs_rank(pl.col("volume")).alias("__a044_rv"),
+    )
     return staged.select(
         (-1.0 * ts_corr(pl.col("high"), pl.col("__a044_rv"), 5)).alias("alpha044")
     ).to_series()
@@ -555,10 +580,12 @@ def alpha055(panel: pl.DataFrame) -> pl.Series:
     pct_k = (pl.col("close") - ts_min(pl.col("low"), 12)) / (
         ts_max(pl.col("high"), 12) - ts_min(pl.col("low"), 12)
     )
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("volume"),
         pct_k.alias("__a055_pk"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a055_pk")).alias("__a055_rk"),
         cs_rank(pl.col("volume")).alias("__a055_rv"),
     )
@@ -600,11 +627,13 @@ def alpha060(panel: pl.DataFrame) -> pl.Series:
         / (pl.col("high") - pl.col("low"))
         * pl.col("volume")
     )
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         williams.alias("__a060_will"),
         ts_argmax(pl.col("close"), 10).alias("__a060_arg"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a060_will")).alias("__a060_rwill"),
         cs_rank(pl.col("__a060_arg")).alias("__a060_rarg"),
     )
@@ -644,11 +673,13 @@ def alpha065(panel: pl.DataFrame) -> pl.Series:
     """
     weighted = pl.col("open") * 0.0078 + pl.col("vwap") * 0.9922
     sum_adv60 = ts_sum(pl.col("adv60"), 9)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_corr(weighted, sum_adv60, 6).alias("__a065_corr"),
         (pl.col("open") - ts_min(pl.col("open"), 14)).alias("__a065_omin"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a065_corr")).alias("__a065_rcorr"),
         cs_rank(pl.col("__a065_omin")).alias("__a065_romin"),
     )
@@ -684,15 +715,18 @@ def alpha068(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("high")).alias("__a068_rh"),
         cs_rank(pl.col("adv15")).alias("__a068_ra"),
-    )
-    staged2 = staged.with_columns(
-        ts_corr(pl.col("__a068_rh"), pl.col("__a068_ra"), 9).alias("__a068_corr"),
         delta(pl.col("close") * 0.518 + pl.col("low") * 0.482, 1).alias("__a068_dpx"),
     )
-    staged3 = staged2.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__a068_dpx"),
+        ts_corr(pl.col("__a068_rh"), pl.col("__a068_ra"), 9).alias("__a068_corr"),
+    )
+    staged3 = staged2.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_rank(pl.col("__a068_corr"), 14).alias("__a068_trc"),
         cs_rank(pl.col("__a068_dpx")).alias("__a068_rdpx"),
     )
@@ -730,18 +764,21 @@ def alpha071(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_rank(pl.col("close"), 3).alias("__a071_trc"),
         ts_rank(pl.col("adv180"), 12).alias("__a071_tra"),
         cs_rank(pl.col("low") + pl.col("open") - pl.col("vwap") - pl.col("vwap")).alias(
             "__a071_rlovw"
         ),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_corr(pl.col("__a071_trc"), pl.col("__a071_tra"), 18).alias("__a071_corr"),
         pl.col("__a071_rlovw").pow(2).alias("__a071_rsq"),
     )
-    staged3 = staged2.with_columns(
+    staged3 = staged2.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_decay_linear(pl.col("__a071_corr"), 4).alias("__a071_dl1"),
         ts_decay_linear(pl.col("__a071_rsq"), 16).alias("__a071_dl2"),
     )
@@ -774,15 +811,18 @@ def alpha072(panel: pl.DataFrame) -> pl.Series:
     Category: ``volume_price``
     """
     mid = (pl.col("high") + pl.col("low")) / 2.0
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_rank(pl.col("vwap"), 4).alias("__a072_trv"),
         ts_rank(pl.col("volume"), 19).alias("__a072_trvol"),
-    )
-    staged2 = staged.with_columns(
         ts_corr(mid, pl.col("adv40"), 9).alias("__a072_corr1"),
+    )
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__a072_corr1"),
         ts_corr(pl.col("__a072_trv"), pl.col("__a072_trvol"), 7).alias("__a072_corr2"),
     )
-    staged3 = staged2.with_columns(
+    staged3 = staged2.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_decay_linear(pl.col("__a072_corr1"), 10).alias("__a072_dl1"),
         ts_decay_linear(pl.col("__a072_corr2"), 3).alias("__a072_dl2"),
     )
@@ -823,11 +863,13 @@ def alpha073(panel: pl.DataFrame) -> pl.Series:
     Category: ``volume_price``
     """
     blend = pl.col("open") * 0.147155 + pl.col("low") * 0.852845
-    staged1 = panel.with_columns(
+    staged1 = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_decay_linear(delta(pl.col("vwap"), 5), 3).alias("__a073_p1_raw"),
         ts_decay_linear(-1.0 * delta(blend, 2) / blend, 3).alias("__a073_p2_raw"),
     )
-    staged2 = staged1.with_columns(
+    staged2 = staged1.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a073_p1_raw")).alias("__a073_p1"),
         ts_rank(pl.col("__a073_p2_raw"), 17).alias("__a073_p2"),
     )
@@ -863,15 +905,18 @@ def alpha074(panel: pl.DataFrame) -> pl.Series:
     """
     weighted = pl.col("high") * 0.0261 + pl.col("vwap") * 0.9739
     sum_adv30 = ts_sum(pl.col("adv30"), 37)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(weighted).alias("__a074_rw"),
         cs_rank(pl.col("volume")).alias("__a074_rv"),
         ts_corr(pl.col("close"), sum_adv30, 15).alias("__a074_corr1"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__a074_corr1"),
         ts_corr(pl.col("__a074_rw"), pl.col("__a074_rv"), 11).alias("__a074_corr2"),
     )
-    staged3 = staged2.with_columns(
+    staged3 = staged2.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a074_corr1")).alias("__a074_rcorr1"),
         cs_rank(pl.col("__a074_corr2")).alias("__a074_rcorr2"),
     )
@@ -911,11 +956,13 @@ def alpha077(panel: pl.DataFrame) -> pl.Series:
     """
     mid = (pl.col("high") + pl.col("low")) / 2.0
     payload = mid + pl.col("high") - pl.col("vwap") - pl.col("high")
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_decay_linear(payload, 20).alias("__a077_dl1"),
         ts_decay_linear(ts_corr(mid, pl.col("adv40"), 3), 6).alias("__a077_dl2"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a077_dl1")).alias("__a077_r1"),
         cs_rank(pl.col("__a077_dl2")).alias("__a077_r2"),
     )
@@ -952,15 +999,18 @@ def alpha078(panel: pl.DataFrame) -> pl.Series:
     weighted = pl.col("low") * 0.352 + pl.col("vwap") * 0.648
     sum_w = ts_sum(weighted, 20)
     sum_adv40 = ts_sum(pl.col("adv40"), 20)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("vwap")).alias("__a078_rv"),
         cs_rank(pl.col("volume")).alias("__a078_rvol"),
         ts_corr(sum_w, sum_adv40, 7).alias("__a078_corr1"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__a078_corr1"),
         ts_corr(pl.col("__a078_rv"), pl.col("__a078_rvol"), 6).alias("__a078_corr2"),
     )
-    staged3 = staged2.with_columns(
+    staged3 = staged2.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a078_corr1")).alias("__a078_base"),
         cs_rank(pl.col("__a078_corr2")).alias("__a078_exp"),
     )
@@ -994,22 +1044,27 @@ def alpha081(panel: pl.DataFrame) -> pl.Series:
     Category: ``volume_price``
     """
     sum_adv10 = ts_sum(pl.col("adv10"), 50)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_corr(pl.col("vwap"), sum_adv10, 8).alias("__a081_corr1"),
         cs_rank(pl.col("vwap")).alias("__a081_rv"),
         cs_rank(pl.col("volume")).alias("__a081_rvol"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         pl.col("__a081_corr1").pow(4).alias("__a081_corr1_p4"),
         ts_corr(pl.col("__a081_rv"), pl.col("__a081_rvol"), 5).alias("__a081_corr2"),
     )
-    staged3 = staged2.with_columns(
+    staged3 = staged2.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__a081_corr2"),
         cs_rank(cs_rank(pl.col("__a081_corr1_p4"))).alias("__a081_rr"),
     )
-    staged4 = staged3.with_columns(
+    staged4 = staged3.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__a081_corr2"),
         ts_product(pl.col("__a081_rr"), 15).alias("__a081_prod"),
     )
-    staged5 = staged4.with_columns(
+    staged5 = staged4.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(log_(pl.col("__a081_prod"))).alias("__a081_lhs"),
         cs_rank(pl.col("__a081_corr2")).alias("__a081_rhs"),
     )
@@ -1057,21 +1112,23 @@ def alpha083(panel: pl.DataFrame) -> pl.Series:
         pl.col("high") - pl.col("low"),
         ts_sum(pl.col("close"), 5) / 5.0,
     )
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("volume"),
         range_ma.alias("__a083_rm"),
+        pl.col("vwap"), pl.col("close"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("volume"),
         delay(pl.col("__a083_rm"), 2).alias("__a083_drm"),
+        safe_div(pl.col("__a083_rm"), pl.col("vwap") - pl.col("close")).alias("__a083_inner"),
     )
-    staged3 = staged2.with_columns(
+    staged3 = staged2.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__a083_inner"),
         cs_rank(pl.col("__a083_drm")).alias("__a083_r1"),
         cs_rank(cs_rank(pl.col("volume"))).alias("__a083_r2"),
     )
-    # Inner: range_ma / (vwap - close); outer: numerator / inner. Both use safe_div.
-    inner = safe_div(pl.col("__a083_rm"), pl.col("vwap") - pl.col("close"))
     return (
-        staged3.with_columns(inner.alias("__a083_inner"))
-        .select(
+        staged3.select(
             safe_div(
                 pl.col("__a083_r1") * pl.col("__a083_r2"),
                 pl.col("__a083_inner"),
@@ -1110,15 +1167,18 @@ def alpha085(panel: pl.DataFrame) -> pl.Series:
     """
     weighted = pl.col("high") * 0.876 + pl.col("close") * 0.124
     mid = (pl.col("high") + pl.col("low")) / 2.0
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_corr(weighted, pl.col("adv30"), 10).alias("__a085_corr1"),
         ts_rank(mid, 4).alias("__a085_trmid"),
         ts_rank(pl.col("volume"), 10).alias("__a085_trv"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__a085_corr1"),
         ts_corr(pl.col("__a085_trmid"), pl.col("__a085_trv"), 7).alias("__a085_corr2"),
     )
-    staged3 = staged2.with_columns(
+    staged3 = staged2.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a085_corr1")).alias("__a085_base"),
         cs_rank(pl.col("__a085_corr2")).alias("__a085_exp"),
     )
@@ -1160,16 +1220,19 @@ def alpha088(panel: pl.DataFrame) -> pl.Series:
         - cs_rank(pl.col("high"))
         - cs_rank(pl.col("close"))
     )
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         spread.alias("__a088_spread"),
         ts_rank(pl.col("close"), 8).alias("__a088_trc"),
         ts_rank(pl.col("adv60"), 21).alias("__a088_tra"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_decay_linear(pl.col("__a088_spread"), 8).alias("__a088_dl1"),
         ts_corr(pl.col("__a088_trc"), pl.col("__a088_tra"), 8).alias("__a088_corr"),
     )
-    staged3 = staged2.with_columns(
+    staged3 = staged2.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_decay_linear(pl.col("__a088_corr"), 7).alias("__a088_dl2"),
         cs_rank(pl.col("__a088_dl1")).alias("__a088_r1"),
     )
@@ -1203,15 +1266,18 @@ def alpha094(panel: pl.DataFrame) -> pl.Series:
     Category: ``volume_price``
     """
     base_inner = pl.col("vwap") - ts_min(pl.col("vwap"), 12)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_rank(pl.col("vwap"), 20).alias("__a094_trv"),
         ts_rank(pl.col("adv60"), 4).alias("__a094_tra"),
         base_inner.alias("__a094_base_inner"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__a094_base_inner"),
         ts_corr(pl.col("__a094_trv"), pl.col("__a094_tra"), 18).alias("__a094_corr"),
     )
-    staged3 = staged2.with_columns(
+    staged3 = staged2.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a094_base_inner")).alias("__a094_base"),
         ts_rank(pl.col("__a094_corr"), 3).alias("__a094_exp"),
     )
@@ -1248,11 +1314,13 @@ def alpha099(panel: pl.DataFrame) -> pl.Series:
     mid = (pl.col("high") + pl.col("low")) / 2.0
     sum_mid = ts_sum(mid, 19)
     sum_adv60 = ts_sum(pl.col("adv60"), 19)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_corr(sum_mid, sum_adv60, 8).alias("__a099_corr1"),
         ts_corr(pl.col("low"), pl.col("volume"), 6).alias("__a099_corr2"),
     )
-    staged2 = staged.with_columns(
+    staged2 = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a099_corr1")).alias("__a099_r1"),
         cs_rank(pl.col("__a099_corr2")).alias("__a099_r2"),
     )

@@ -9,7 +9,7 @@ Used by:
   when a user strategy expression like ``Rank(close) - alpha001`` references
   a factor symbol, the compiler resolves it via this registry instead of
   treating it as an ordinary panel column.
-* ``aurumq_rl.factors._docs`` to extract docstring → markdown documentation.
+* ``src.factors._docs`` to extract docstring → markdown documentation.
 
 Design notes
 ------------
@@ -44,10 +44,12 @@ __all__ = [
     "FactorEntry",
     "ALPHA101_REGISTRY",
     "GTJA191_REGISTRY",
+    "FUND79_REGISTRY",
     "FACTOR_CLIP_LIMIT",
     "list_all_factors",
     "register_alpha101",
     "register_gtja191",
+    "register_fund79",
     "resolve_for_aqml",
     "sanitize_factor_series",
 ]
@@ -65,23 +67,26 @@ def sanitize_factor_series(series: pl.Series) -> pl.Series:
 
     Defends downstream consumers (``np.percentile``, cross-section z-score,
     ML training) against factor-library overflow / divide-by-zero artifacts:
-        - ±inf → null (numpy's percentile returns nan + warns on inf input)
+        - ±inf | NaN → null (numpy's percentile returns nan + warns on inf input)
         - |x| > 1e6 → clipped (gtja_017's ``rank ^ delta`` blew up to 1e+302)
         - finite, in-range → unchanged
 
-    Returns a new Float64 Series of the same length and name.
+    Non-float inputs (标记列等) 不做 inf/nan 判定与截断，只统一转成 Float32。
+
+    Returns a new Series of the same length and name.
     Cheap (one with_columns expression), so safe to apply on every factor.
     """
     import polars as pl
 
-    # if series.dtype != pl.Float64:
-    #     series = series.cast(pl.Float64, strict=False)
     name = series.name
+    if series.dtype.is_float():
+        cleaned = (pl.when(pl.col(name).is_infinite() | pl.col(name).is_nan())
+                   .then(None)
+                   .otherwise(pl.col(name).clip(-FACTOR_CLIP_LIMIT, FACTOR_CLIP_LIMIT)))
+    else:
+        cleaned = pl.col(name)
     return pl.DataFrame({name: series}).with_columns(
-        pl.when(pl.col(name).is_infinite() | pl.col(name).is_nan())
-        .then(None)
-        .otherwise(pl.col(name).clip(-FACTOR_CLIP_LIMIT, FACTOR_CLIP_LIMIT))
-        .alias(name)
+        cleaned.cast(pl.Float32).alias(name)
     )[name]
 
 
@@ -96,7 +101,6 @@ def _wrap_impl_with_sanitizer(impl: FactorImpl) -> FactorImpl:
     _sanitized.__doc__ = getattr(impl, "__doc__", None)
     _sanitized.__wrapped__ = impl  # type: ignore[attr-defined]
     return _sanitized
-
 
 @dataclass(frozen=True)
 class FactorEntry:
@@ -115,6 +119,7 @@ class FactorEntry:
 
 ALPHA101_REGISTRY: dict[str, FactorEntry] = {}
 GTJA191_REGISTRY: dict[str, FactorEntry] = {}
+FUND79_REGISTRY: dict[str, FactorEntry] = {}
 
 
 def register_alpha101(entry: FactorEntry) -> FactorEntry:
@@ -137,7 +142,6 @@ def register_alpha101(entry: FactorEntry) -> FactorEntry:
     ALPHA101_REGISTRY[entry.id] = sanitized_entry
     return sanitized_entry
 
-
 def register_gtja191(entry: FactorEntry) -> FactorEntry:
     """Register a factor in the gtja191 registry (idempotent on identical entry).
 
@@ -155,6 +159,23 @@ def register_gtja191(entry: FactorEntry) -> FactorEntry:
     GTJA191_REGISTRY[entry.id] = sanitized_entry
     return sanitized_entry
 
+def register_fund79(entry: FactorEntry) -> FactorEntry:
+    """
+    Register a factor in the custom(fund79) registry (idempotent on identical entry).
+
+    See :func:`register_alpha101` for the auto-sanitization contract.
+    """
+    sanitized_entry = dataclasses.replace(entry, impl=_wrap_impl_with_sanitizer(entry.impl))
+    if entry.id in FUND79_REGISTRY and FUND79_REGISTRY[entry.id] is not sanitized_entry:
+        existing_impl = getattr(
+            FUND79_REGISTRY[entry.id].impl, "__wrapped__", FUND79_REGISTRY[entry.id].impl
+        )
+        if existing_impl is not entry.impl:
+            raise ValueError(
+                f"fund79 factor {entry.id!r} already registered with a different entry"
+            )
+    FUND79_REGISTRY[entry.id] = sanitized_entry
+    return sanitized_entry
 
 def list_all_factors() -> dict[str, FactorEntry]:
     """Return a merged view of alpha101 + gtja191 registries.
@@ -163,10 +184,10 @@ def list_all_factors() -> dict[str, FactorEntry]:
     Both factor families share an id-namespace by convention (``alpha`` and
     ``gtja_`` prefixes); collisions raise.
     """
-    overlap = ALPHA101_REGISTRY.keys() & GTJA191_REGISTRY.keys()
+    overlap = ALPHA101_REGISTRY.keys() & GTJA191_REGISTRY.keys() & FUND79_REGISTRY.keys()
     if overlap:
         raise RuntimeError(f"Factor id collision across registries: {sorted(overlap)}")
-    return {**ALPHA101_REGISTRY, **GTJA191_REGISTRY}
+    return {**ALPHA101_REGISTRY, **GTJA191_REGISTRY, **FUND79_REGISTRY}
 
 
 def resolve_for_aqml(name: str, df: pl.DataFrame) -> pl.Series:

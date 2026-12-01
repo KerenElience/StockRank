@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_gtja191
+from src.factors.registry import FactorEntry, register_gtja191
 
 from ._ops import (
     abs_,
@@ -80,12 +80,14 @@ def gtja_083(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("high")).alias("__g083_rh"),
         rank(pl.col("volume")).alias("__g083_rv"),
     )
-    staged = staged.with_columns(
-        covariance(pl.col("__g083_rh"), pl.col("__g083_rv"), 5).alias("__g083_c")
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        covariance(pl.col("__g083_rh"), pl.col("__g083_rv"), 5).alias("__g083_c"),
     )
     return staged.select(
         (-1.0 * rank(pl.col("__g083_c"))).alias("gtja_083").cast(pl.Float64)
@@ -199,10 +201,20 @@ def gtja_087(panel: pl.DataFrame) -> pl.Series:
     spread_den = pl.col("open") - (pl.col("high") + pl.col("low")) / 2.0 + 1e-7
     arm2_inner = decay_linear(spread_num / spread_den, 11)
     arm2 = ts_rank(arm2_inner, 7)
-    staged = panel.with_columns(arm1_inner.alias("__g087_a1_inner"))
-    staged = staged.with_columns(rank(pl.col("__g087_a1_inner")).alias("__g087_r1"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        arm1_inner.alias("__g087_a1_inner"),
+        arm2.alias("__g087_a2"),
+    )
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        rank(pl.col("__g087_a1_inner")).alias("__g087_r1"),
+        pl.col("__g087_a2"),
+    )
     return staged.select(
-        ((pl.col("__g087_r1") + arm2) * -1.0).alias("gtja_087").cast(pl.Float64)
+        ((pl.col("__g087_r1") + pl.col("__g087_a2")) * -1.0)
+        .alias("gtja_087")
+        .cast(pl.Float64)
     ).to_series()
 
 
@@ -266,12 +278,14 @@ def gtja_090(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("vwap")).alias("__g090_rw"),
         rank(pl.col("volume")).alias("__g090_rv"),
     )
-    staged = staged.with_columns(
-        corr(pl.col("__g090_rw"), pl.col("__g090_rv"), 5).alias("__g090_c")
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        corr(pl.col("__g090_rw"), pl.col("__g090_rv"), 5).alias("__g090_c"),
     )
     return staged.select(
         (-1.0 * rank(pl.col("__g090_c"))).alias("gtja_090").cast(pl.Float64)
@@ -299,11 +313,13 @@ def gtja_091(panel: pl.DataFrame) -> pl.Series:
     c = pl.col("close")
     arm1_inner = c - ts_max(c, 5)
     cor = corr(mean(pl.col("volume"), 40), pl.col("low"), 5)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         arm1_inner.alias("__g091_a1"),
         cor.alias("__g091_c"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("__g091_a1")).alias("__g091_r1"),
         rank(pl.col("__g091_c")).alias("__g091_r2"),
     )
@@ -338,10 +354,20 @@ def gtja_092(panel: pl.DataFrame) -> pl.Series:
     cor = corr(mean(pl.col("volume"), 180), pl.col("close"), 13)
     arm2_inner = decay_linear(abs_(cor), 5)
     arm2 = ts_rank(arm2_inner, 15)
-    staged = panel.with_columns(arm1_inner.alias("__g092_a1"))
-    staged = staged.with_columns(rank(pl.col("__g092_a1")).alias("__g092_r1"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        arm1_inner.alias("__g092_a1"),
+        arm2.alias("__g092_a2"),
+    )
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        rank(pl.col("__g092_a1")).alias("__g092_r1"),
+        pl.col("__g092_a2"),
+    )
     return staged.select(
-        (pl.max_horizontal(pl.col("__g092_r1"), arm2) * -1.0).alias("gtja_092").cast(pl.Float64)
+        (pl.max_horizontal(pl.col("__g092_r1"), pl.col("__g092_a2")) * -1.0)
+        .alias("gtja_092")
+        .cast(pl.Float64)
     ).to_series()
 
 
@@ -497,12 +523,14 @@ def gtja_099(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("close")).alias("__g099_rc"),
         rank(pl.col("volume")).alias("__g099_rv"),
     )
-    staged = staged.with_columns(
-        covariance(pl.col("__g099_rc"), pl.col("__g099_rv"), 5).alias("__g099_co")
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        covariance(pl.col("__g099_rc"), pl.col("__g099_rv"), 5).alias("__g099_co"),
     )
     return staged.select(
         (-1.0 * rank(pl.col("__g099_co"))).alias("gtja_099").cast(pl.Float64)

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_gtja191
+from src.factors.registry import FactorEntry, register_gtja191
 
 from ._ops import (
     corr,
@@ -66,7 +66,8 @@ def gtja_021(panel: pl.DataFrame) -> pl.Series:
     Category: ``momentum``
     """
     val_mean = mean(pl.col("vwap"), 6)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         val_mean.alias("__g021_y"),
         _stock_row_index(panel).alias("__g021_x"),
     )
@@ -179,12 +180,14 @@ def gtja_025(panel: pl.DataFrame) -> pl.Series:
     ret_sum = sum_(pl.col("returns"), 150)
     vol_ratio = pl.col("volume") / mean(pl.col("volume"), 20)
     vol_ewma = sma(vol_ratio, 9, 1)  # ewm(alpha=1/9)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         delta(vwap, 7).alias("__g025_d7"),
         vol_ewma.alias("__g025_ve"),
         ret_sum.alias("__g025_rs"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("__g025_d7")).alias("__g025_rd"),
         rank(pl.col("__g025_ve")).alias("__g025_rv"),
         rank(pl.col("__g025_rs")).alias("__g025_rr"),
@@ -309,7 +312,7 @@ def gtja_030(panel: pl.DataFrame) -> pl.Series:
     Guotai Junan Formula
     --------------------
         WMA((REGRESI(CLOSE/DELAY(CLOSE)-1, MKT, SMB, HML, 60))^2, 20)
-
+  
     Daic115 marks this as ``unfinished=True`` and returns ``None``.
     A faithful implementation requires Fama-French factor exposures
     which the synthetic panel does not provide. We return an all-NaN
@@ -364,14 +367,19 @@ def gtja_032(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("high")).alias("__g032_rh"),
         rank(pl.col("volume")).alias("__g032_rv"),
     )
-    staged = staged.with_columns(
-        corr(pl.col("__g032_rh"), pl.col("__g032_rv"), 3).alias("__g032_c")
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        corr(pl.col("__g032_rh"), pl.col("__g032_rv"), 3).alias("__g032_c"),
     )
-    staged = staged.with_columns(rank(pl.col("__g032_c")).alias("__g032_rc"))
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        rank(pl.col("__g032_c")).alias("__g032_rc"),
+    )
     return staged.select(
         (-1.0 * sum_(pl.col("__g032_rc"), 3)).alias("gtja_032").cast(pl.Float64)
     ).to_series()
@@ -404,16 +412,22 @@ def gtja_033(panel: pl.DataFrame) -> pl.Series:
     ret = pl.col("returns")
     ret_sum = sum_(ret, 240) - sum_(ret, 20)
     turn_proxy = pl.col("amount") / pl.col("cap")
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        low_min.alias("__g033_lm"),
         ret_sum.alias("__g033_rs"),
         turn_proxy.alias("__g033_tp"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("__g033_lm"),
         rank(pl.col("__g033_rs")).alias("__g033_rr"),
         rank(pl.col("__g033_tp")).alias("__g033_rt"),
     )
     expr = (
-        ((-1.0 * low_min) + delay(low_min, 5)) * pl.col("__g033_rr") * delay(pl.col("__g033_rt"), 5)
+        ((-1.0 * pl.col("__g033_lm")) + delay(pl.col("__g033_lm"), 5))
+        * pl.col("__g033_rr")
+        * delay(pl.col("__g033_rt"), 5)
     )
     return staged.select(expr.alias("gtja_033").cast(pl.Float64)).to_series()
 
@@ -467,11 +481,13 @@ def gtja_035(panel: pl.DataFrame) -> pl.Series:
     weighted = pl.col("open") * 0.65 + pl.col("close") * 0.35
     cor_inner = corr(pl.col("volume"), weighted, 17)
     part2_inner = sma(cor_inner, 7, 1)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         part1_inner.alias("__g035_p1"),
         part2_inner.alias("__g035_p2"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("__g035_p1")).alias("__g035_r1"),
         rank(pl.col("__g035_p2")).alias("__g035_r2"),
     )
@@ -497,14 +513,19 @@ def gtja_036(panel: pl.DataFrame) -> pl.Series:
     Direction: ``normal``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("volume")).alias("__g036_rv"),
         rank(pl.col("vwap")).alias("__g036_rw"),
     )
-    staged = staged.with_columns(
-        corr(pl.col("__g036_rv"), pl.col("__g036_rw"), 6).alias("__g036_c")
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        corr(pl.col("__g036_rv"), pl.col("__g036_rw"), 6).alias("__g036_c"),
     )
-    staged = staged.with_columns(sum_(pl.col("__g036_c"), 2).alias("__g036_s"))
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        sum_(pl.col("__g036_c"), 2).alias("__g036_s"),
+    )
     return staged.select(rank(pl.col("__g036_s")).alias("gtja_036").cast(pl.Float64)).to_series()
 
 
@@ -534,7 +555,10 @@ def gtja_037(panel: pl.DataFrame) -> pl.Series:
     ret = vwap / delay(vwap, 1) - 1.0
     product = sum_(pl.col("open"), 5) * sum_(ret, 5)
     accel = product - delay(product, 10)
-    staged = panel.with_columns(accel.alias("__g037_a"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        accel.alias("__g037_a"),
+    )
     return staged.select(
         (-1.0 * rank(pl.col("__g037_a"))).alias("gtja_037").cast(pl.Float64)
     ).to_series()
@@ -587,11 +611,13 @@ def gtja_039(panel: pl.DataFrame) -> pl.Series:
     vol_long = sum_(mean(pl.col("volume"), 180), 37)
     cor = corr(weighted, vol_long, 14)
     p2_inner = decay_linear(cor, 12)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         p1_inner.alias("__g039_p1"),
         p2_inner.alias("__g039_p2"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("__g039_p1")).alias("__g039_r1"),
         rank(pl.col("__g039_p2")).alias("__g039_r2"),
     )

@@ -11,7 +11,7 @@ rows. Functions that mix time-series (``stock_code`` partitioned) and
 cross-section (``trade_date`` partitioned) operators must materialise an
 intermediate column first — polars cannot reliably nest different
 ``over(...)`` partitions inside one expression. Helpers from
-:mod:`aurumq_rl.factors.alpha101._ops` are reused throughout.
+:mod:`src.factors.alpha101._ops` are reused throughout.
 
 All factors here are flagged ``direction='reverse'`` in
 :data:`aurumq.rules.alpha101_library.ALPHA101_FACTORS`; that flag is
@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_alpha101
+from src.factors.registry import FactorEntry, register_alpha101
 
 from ._ops import (
     cs_rank,
@@ -110,7 +110,10 @@ def alpha008(panel: pl.DataFrame) -> pl.Series:
     sum_ret = ts_sum(pl.col("returns"), 5)
     product = sum_open * sum_ret
     accel = product - delay(product, 10)
-    staged = panel.with_columns(accel.alias("__a008_accel"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        accel.alias("__a008_accel"),
+    )
     return staged.select(
         (-1.0 * cs_rank(pl.col("__a008_accel"))).alias("alpha008").cast(pl.Float64)
     ).to_series()
@@ -188,7 +191,10 @@ def alpha010(panel: pl.DataFrame) -> pl.Series:
     d1 = delta(pl.col("close"), 1)
     inner = if_then_else(ts_max(d1, 4) < 0.0, d1, -1.0 * d1)
     inner_branch = if_then_else(ts_min(d1, 4) > 0.0, d1, inner)
-    staged = panel.with_columns(inner_branch.alias("__a010_branch"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        inner_branch.alias("__a010_branch"),
+    )
     return staged.select(
         cs_rank(pl.col("__a010_branch")).alias("alpha010").cast(pl.Float64)
     ).to_series()
@@ -228,7 +234,8 @@ def alpha017(panel: pl.DataFrame) -> pl.Series:
     tsr_close = ts_rank(pl.col("close"), 10)
     accel = delta(delta(pl.col("close"), 1), 1)
     vol_surge = ts_rank(pl.col("volume") / pl.col("adv20"), 5)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         tsr_close.alias("__a017_a"),
         accel.alias("__a017_b"),
         vol_surge.alias("__a017_c"),
@@ -280,7 +287,8 @@ def alpha019(panel: pl.DataFrame) -> pl.Series:
         (pl.col("close") - delay(pl.col("close"), 7)) + delta(pl.col("close"), 7)
     )
     annual = ts_sum(pl.col("returns"), 250)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         sign_part.alias("__a019_sign"),
         annual.alias("__a019_ann"),
     )
@@ -315,8 +323,12 @@ def alpha038(panel: pl.DataFrame) -> pl.Series:
     Category: ``momentum``
     """
     tsr_close = ts_rank(pl.col("close"), 10)
-    staged = panel.with_columns(tsr_close.alias("__a038_tsr"))
-    expr = -1.0 * cs_rank(pl.col("__a038_tsr")) * cs_rank(pl.col("close") / pl.col("open"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        tsr_close.alias("__a038_tsr"),
+        (pl.col("close") / pl.col("open")).alias("__a038_co"),
+    )
+    expr = -1.0 * cs_rank(pl.col("__a038_tsr")) * cs_rank(pl.col("__a038_co"))
     return staged.select(expr.alias("alpha038").cast(pl.Float64)).to_series()
 
 
@@ -361,7 +373,8 @@ def alpha045(panel: pl.DataFrame) -> pl.Series:
     # window=2 → 5: see Implementation Note 2.
     short_corr = ts_corr(pl.col("close"), pl.col("volume"), 5)
     long_short_corr = ts_corr(ts_sum(pl.col("close"), 5), ts_sum(pl.col("close"), 20), 5)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         lagged_ma.alias("__a045_ma"),
         short_corr.alias("__a045_sc"),
         long_short_corr.alias("__a045_lsc"),
@@ -499,7 +512,8 @@ def alpha052(panel: pl.DataFrame) -> pl.Series:
     low_term = -1.0 * low_min5 + delay(low_min5, 5)
     excess = (ts_sum(pl.col("returns"), 240) - ts_sum(pl.col("returns"), 20)) / 220.0
     vol_tsr = ts_rank(pl.col("volume"), 5)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         low_term.alias("__a052_low"),
         excess.alias("__a052_ex"),
         vol_tsr.alias("__a052_vt"),
@@ -573,7 +587,10 @@ def alpha_custom_decaylinear_mom(panel: pl.DataFrame) -> pl.Series:
     Category: ``momentum``
     """
     decay = ts_decay_linear(pl.col("returns"), 10)
-    staged = panel.with_columns(decay.alias("__a_custom_dl_mom"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        decay.alias("__a_custom_dl_mom"),
+    )
     return staged.select(
         cs_rank(pl.col("__a_custom_dl_mom")).alias("alpha_custom_decaylinear_mom").cast(pl.Float64)
     ).to_series()
@@ -606,7 +623,10 @@ def alpha_custom_argmax_recent(panel: pl.DataFrame) -> pl.Series:
     Category: ``momentum``
     """
     arg = ts_argmax(pl.col("close"), 20)
-    staged = panel.with_columns(arg.alias("__a_custom_arg_recent"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        arg.alias("__a_custom_arg_recent"),
+    )
     return staged.select(
         (1.0 - cs_rank(pl.col("__a_custom_arg_recent")))
         .alias("alpha_custom_argmax_recent")

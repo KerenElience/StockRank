@@ -1,0 +1,131 @@
+# 基于日线频率的排序选股模型
+基于tdx付费源日频数据使用树模型对沪深主板(非科创、非创新)排序选股的研究、探索、与实践部署。项目仅使用`aurumq-rl`项目中的alpha101以及gtja191因子计算，其余部分均为自建。项目部分思路参考[Liao Tonglang](https://quant67.com/)博客`量化交易`文章内容。
+
+# Feature 特点
+1. 数据：严格的前视审查，对于前视特征零容忍；
+2. 数据：对于NaN值的边界处理完善；
+3. 数据：使用DuckDB列式存储日线原始数据（单线写入，多线读取），节省内存，加快读取；
+4. 数据：因子行业市值中性化+rank，确保模型不受风格切换影响（使用$t_{close}-n\~t_{close}$日数据执行训练）；
+5. 数据：标签行业市值中性化+rank+逆高斯变换(对停牌\涨跌停\st特殊处理)，与特征构造对称，确保模型不在缝隙中学习，标签使用\D = [3, 5, 10, 15,  20\]日构建满足大多数预测需求（原始收益计算使用$log(t_{open}+1+D) - log(t_{open}+1)$）; 
+6. 数据：采用Polar与PyArrow对数据进行流式处理，高精度计算，低精度存储。因子数据计算精度控制在float64，落盘控制在float32存储友好；
+7. 探索：支持Optuna对lgb\xgb\cat模型调参，采用Purged/embargo策略进行Fold；
+8. 探索：支持lgb\xgb\cat模型独立验证，自带IC评估器；
+9.  训练：支持滚动训练(walk forward)，分为expanding、sliding模式。
+10. 训练：支持分年度、季度时间线滚动训练；
+11. 验证：自带缓冲调仓+市值约束+行业上限+趋势降仓的逐日回测；
+12. 验证：支持自定义回测class;
+13. 验证：自带Barra归因（部分因子为近似计算，涉及日内数据存储过大暂无无日内波动相关因子）；
+14. 实盘：适配散户小资金，自动交易机器人/脚本（待实现）；
+
+# Usage 使用
+## 1. 用户需要自行获取付费源数据:
+数据契约如下:
+| 原表头 | 字段名 | 原表头 | 字段名 |
+| --- | --- | --- | --- |
+| 日期 | `date` | 成交量(手) | `volume` |
+| 代码 | `stock_code` | 成交额(千元) | `amount` |
+| 名称 | `name` | 复权因子 | `adj_factor` |
+| 行业 | `industry_name` | 市盈率TTM | `pe_ttm` |
+| 开盘价 | `open` | 市净率 | `pb` |
+| 最高价 | `high` | 市销率TTM | `ps_ttm` |
+| 最低价 | `low` | 股息率TTM% | `dv_ttm` |
+| 收盘价 | `close` | 总股本(万股) | `total_share` |
+| 昨日收盘价 | `prev_close` | 流通股本(万股) | `float_share` |
+| 涨幅% | `pct_chg` | 自由流通股本(万股) | `free_float_share` |
+## 2. 构建数据库
+```bash
+##构建ohlcv.duckdb
+python localbuild_database.py --csv-path <你的csv数据存放目录>
+
+## 构建行业名称至代码的映射
+python scripts/data/industry.py tdx-map --sample <指定日线数据csv>
+
+## 爬取存续股申万行业样本（建立申万到 tdx 的桥接）
+python scripts/data/industry.py fetch-listed
+
+## 爬取无历史行业的退市股
+python scripts/data/industry.py fetch-delisted
+
+## 回填退市股行业：优先沿用个股最后一天非空行业
+python scripts/data/industry.py apply
+
+## baostock拉取**历史**退市信息
+python get_share_status.py --full
+##根据tdx数据重建历史停牌信息
+python build_suspend.py --since 1990-12-19
+```
+## 3. 构建训练特征面板
+```bash
+# 构建原始的量价+估值因子面板
+## --column-config输入含有drop:[...]内容的json文件路径即可
+python build_feature_panel.py --column-config <冗余因子.json>
+
+# 对特征进行rankz，二值化和部分
+python rankz_feature.py --feature-panel-in <raw panel path> --feature-panel-out <clean panel path> --column-config <rankz.json>
+```
+- rankz.json包含需要跳过截面排序的列，例如市场类因子属于全市场共用不需要rank化，catergory分类标签同样不需要rank化：
+```json
+{
+  "pass_cols": ["pe_missing", "dv_missing", "adj_event"],
+  "pass_prefix": ["mkt_"]
+}
+- 冗余因子由全因子面板建立后的rankz生成截面面板执行`collinearity.py`脚本计算相关性高的因子，而后进行模型训练消融实验结果而来。
+
+```
+## 4. 构建标签面板
+```bash
+# 需要先构建出涨跌停的数据，基于日线数据和退市停牌信息
+python price_limit.py --out <outpath>
+
+# 标签行业市值中性化
+python target_y_neutralized.py --out <outpath>
+```
+## 5. 训练与回测
+```bash
+## 滚动训练
+python rolling_train.py \
+    --model lgb \
+    --target <target.parquet> \
+    --target-col <需要预测的标签值列名> \
+    --params-json <模型参数> \
+    --period <滚动窗口 week、month、quarter、half、year> \
+    --oos-start <YYYY-MM-DD> \
+    --oos-end <YYYY-MM-DD> \
+    --train-start <YYYY-MM-DD> \
+    --round <训练轮次> \
+    --out <outpath>
+```
+
+- 默认使用`--mode expanding`拓展窗口训练模式，`--mode sliding`切换为滑动窗口模式
+- 自动输出result.json文件
+- 支持每个训练窗口自行早停，需要指定`--valid-days <int> --early-stoping <int>`，开启后由于使用purged fold方式，测试集也将跳过valid-days进行测试，若模型本身信号衰减过快可能导致回测指标崩塌。
+
+## 6. 交易Agent
+待实现
+
+
+## 数据库日更新
+### 获取付费源数据（需要个人自己匹配）
+```shell
+## pandownload.py自用脚本，不进行开源
+python pandownload.py
+```
+### 1. 付费源 CSV 入库
+```python scripts/data/localbuild_database.py --db-path data/ohlcv_origin.duckdb --csv-path data/new```
+### 2. 回填缺失的行业信息
+```python scripts/data/industry.py apply```
+### 3. 补充停牌信息（新日期在这里生成，isST 暂为 NULL）
+```python scripts/data/build_suspend.py --since <上一交易日>```
+### 4. 补充 isST（读到 isST 为 NULL 的日期就会处理）
+```python scripts/data/build_isst_from_csv.py```
+### 5. 更新price_limit.parquet
+```python scripts/data/price_limit.py --out <data/price_limit.parquet>```
+### 6. 执行增量更新raw_panel
+冗余因子需要与全量面板使用文件保持一致
+```python scripts/data/build_feature_panel.py --incremental --column-config <冗余因子.json>```
+原始因子面板存储采用float64
+### 7. 执行增量更新clean_panel
+```python scripts/sl/rankz_features.py --incremental --column-config <rankz.json>```
+rankz面板存储采用float32
+### 8. 更新target(可选)
+```python scripts/sl/target_y_neutralized.py```

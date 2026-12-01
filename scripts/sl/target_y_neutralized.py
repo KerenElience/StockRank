@@ -1,0 +1,244 @@
+"""Compute proximity-weighted target_y from realized_returns + market_returns.
+
+与 `target.py` 的唯一区别在中性化口径：
+
+    target.py               y_resid = y_valid - mean over (trade_date, industry, cap_bucket)
+    target_y_neutralized    y_resid = y_valid - P_[行业哑变量, log(cap)] y_valid   （逐日）
+
+后者与 rankz 特征面板的 `design_q`（`rankz_features.py`）使用同一投影基，
+标签与特征落在同一子空间，避免标签比特征多删一层（原桶策略日均 202 个参数，
+线性投影日均 58 个）。
+
+Per spec §2:
+    buy in t+1,
+    sell in t+1+d,
+    y_t = log(open_adj[t+1+d] / open_adj[t+1])
+
+y_excess = log(open[t+1+d]/open[t+1]) - log(benchmark[t+1+d]/benchmark[t+1])
+benchmark use daily averge returns
+
+T+1 comes directly from realized_returns. T+2 and T+3 are obtained by
+self-shifting the same table on trade_date: at anchor trade_date D,
+T+2 == realized_returns[trade_date == D's next trading day]'s pct_chg_t_plus_1.
+
+Rows where T+3 (i.e. anchor date's third forward trading day) is missing
+in the panel are DROPPED — no partial-window y is emitted.
+"""
+from __future__ import annotations
+
+import argparse
+import duckdb
+import logging
+import sys
+from pathlib import Path
+
+import polars as pl
+from scipy.stats import norm
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent.parent
+if str(PROJECT_DIR) not in sys.path:
+    sys.path.insert(0, str(PROJECT_DIR))
+from scripts.data.parse import ORIGIN_DB, STATUS_DB
+from scripts.data.utils import mainboard_sql
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_PRICE_LIMIT = PROJECT_DIR / "data" / "price_limit.parquet"
+DEFAULT_OUT = PROJECT_DIR / "data" / "target_y_neutralized.parquet"
+
+
+def load_suspend(duckdb_path: str):
+    """
+    Load ST/suspend status for calculate returns
+    """
+    con = duckdb.connect(duckdb_path, read_only=True)
+    query = f"""
+    SELECT stock_code, date as trade_date, suspend
+    FROM st_daily
+    WHERE {mainboard_sql()}
+    ORDER BY stock_code, CAST(date AS DATE)
+    """
+    df = con.execute(query).pl()
+    con.close()
+    logger.info("加载停牌(suspend)信息完成")
+    return df
+
+
+def linear_neutral_resid(y: pl.Expr, lc: pl.Expr) -> pl.Expr:
+    """逐日对 [行业哑变量, log(cap)] 取残差（FWL：先组内去均值，再回归 lc）。
+
+    null / inf 行不参与均值与回归，其残差为 null（与 rankz 的 isfinite 判据一致）。
+    """
+    ok = y.is_finite() & lc.is_finite()
+    y = pl.when(ok).then(y).otherwise(None)
+    lc = pl.when(ok).then(lc).otherwise(None)
+    y_ind = y - y.mean().over(["trade_date", "industry"])
+    lc_ind = lc - lc.mean().over(["trade_date", "industry"])
+    denom = (lc_ind ** 2).sum().over("trade_date")
+    beta = (
+        pl.when(denom > 0)
+        .then((y_ind * lc_ind).sum().over("trade_date") / denom)
+        .otherwise(None)
+    )
+    return y_ind - beta * lc_ind
+
+
+def compute_returns(db_path: Path, status_path: Path,
+                    price_limit_path: Path,
+                    entry_lag: int = 1, shift_days: list = None):
+    """
+    Calculate returns
+
+    Args:
+        - db_path: database which contain the price for daily, suggest use hfq data
+        - status_path: database contained isST, suspend
+        - price_limit_path: parquet contained limit_up, limit_down
+        - entry_lag: how many days will buy the stock.
+        - shift_days: used future D days to calculate the profit.
+
+    Return:
+        - returns pl.DataFrame
+    """
+    if shift_days is None:
+        shift_days = [3, 5, 10, 15, 20]
+    logger.info(f"默认计算{shift_days}持仓日对数收益及其rank")
+    con = duckdb.connect(db_path)
+    query = f"""
+    SELECT stock_code, date AS trade_date,
+    open * adj_factor AS open,
+    close* total_share AS cap,
+    industry_lvl2 AS industry
+    FROM stock_daily
+    WHERE {mainboard_sql()}
+    """
+    df = con.execute(query).pl()
+    con.close()
+    suspend = load_suspend(status_path)
+    price_limit = pl.read_parquet(price_limit_path)
+
+    df = (df.join(suspend, on=["trade_date", "stock_code"], how="full", coalesce=True)
+          .join(price_limit, on=["trade_date", "stock_code"], how="left")
+          )
+    ## 修复suspend（防御性）
+    df = df.with_columns(
+        pl.when((pl.col("suspend") == 1) & pl.col("open").is_not_null())
+        .then(0)
+        .otherwise(pl.col("suspend"))
+        .alias("suspend")
+    )
+    df = df.sort(["trade_date", "stock_code"])
+    #停牌日入场
+    is_suspend = (pl.col("suspend") == 1).fill_null(False)
+
+    #t+1日入场时涨停或t+1日一字板涨跌停无法买进(跌停视为买不到)
+    entry_limit_up = (
+        pl.col("open_limit_up").shift(-1).over("stock_code").fill_null(0) |
+        pl.col("one_line_up").shift(-1).over("stock_code").fill_null(0) |
+        pl.col("one_line_down").shift(-1).over("stock_code").fill_null(0)
+    )
+
+    # 中性化样本：市值与行业均有效
+    base = (
+        pl.col("cap").is_not_null() & (pl.col("cap") > 0) & pl.col("industry").is_not_null()
+    )
+    lc = pl.when(base).then(pl.col("cap").log()).otherwise(None)
+
+    for d in shift_days:
+        # t+d日跌停，无法卖出
+        exit_limit_down = (
+            pl.col("limit_down").shift(-d-entry_lag).over("stock_code").fill_null(False)
+        )
+        # 持有日内停牌(t+1 到 t+d)
+        hold_suspend = pl.sum_horizontal([
+            is_suspend.shift(-i).over("stock_code").fill_null(True).cast(pl.Int8)
+            for i in range(entry_lag, entry_lag + d + 1)
+        ]).alias(f"hold_suspened_{d}days")
+
+        # 标签计算
+        entry_open = pl.col("open").shift(-entry_lag).over("stock_code")
+        exit_open = pl.col("open").shift(-entry_lag-d).over("stock_code")
+        ratio = exit_open / entry_open
+        df = df.with_columns(
+            hold_suspend,
+            pl.when(ratio.is_finite() & ratio.is_not_null() & (ratio > 0))
+            .then(ratio.log())
+            .otherwise(None).alias(f"ret_{d}")
+        )
+        invalid = (
+            entry_limit_up |
+            exit_limit_down |
+            (pl.col(f"hold_suspened_{d}days") > 0) |
+            pl.col(f"ret_{d}").is_null() |
+            pl.col("open").is_null()  #停牌空数据剔除
+        ).alias(f"y_invalid{d}")
+        df = df.with_columns(
+            invalid,
+            pl.col(f"ret_{d}").mean().over("trade_date").alias("benchmark")
+        ).with_columns(
+            (pl.col(f"ret_{d}") - pl.col(f"benchmark")).alias(f"y_excess_{d}")
+        ).drop([f"hold_suspened_{d}days", "benchmark"])
+        logger.info("总数据: %d 条, 持仓日: %d 天, 无效数据: %d 条, 占比 %.3f",
+                    len(df), d, len(df.filter(pl.col(f"y_invalid{d}")==1)),
+                    len(df.filter(pl.col(f"y_invalid{d}")==1))/len(df) *100)
+
+        # 逐日对 [行业哑变量, log(cap)] 线性投影取残差
+        df = df.with_columns(
+            pl.when(pl.col(f"y_invalid{d}") == 0)
+            .then(pl.col(f"ret_{d}"))
+            .otherwise(None)
+            .alias(f"y_valid{d}"),
+            pl.when(pl.col(f"y_invalid{d}") == 1)
+            .then(None)
+            .otherwise(pl.col(f"y_excess_{d}"))
+            .alias(f"y_excess_{d}")
+        ).with_columns(
+            linear_neutral_resid(
+                pl.when(base).then(pl.col(f"y_valid{d}")).otherwise(None), lc
+            ).alias(f"y_resid{d}")
+        ).with_columns(
+            pl.col(f"y_resid{d}").rank().over("trade_date").alias(f"y_rank{d}"),
+            pl.col(f"y_resid{d}").is_not_null().sum().over("trade_date").alias(f"N_valid{d}")
+        )
+
+        df = df.with_columns(
+            ((pl.col(f"y_rank{d}") - 0.5) / pl.col(f"N_valid{d}")).alias(f"y_rank_pct{d}")
+        ).with_columns(
+            pl.col(f"y_rank_pct{d}")
+            .map_batches(lambda s: norm.ppf(s.to_numpy()), return_dtype=pl.Float32)
+            .alias(f"gaussian_rank{d}")
+        ).with_columns(
+            pl.col(f"gaussian_rank{d}").fill_nan(None).alias(f"gaussian_rank{d}")
+        ).drop([f"y_invalid{d}", f"y_valid{d}", f"y_rank{d}", f"y_rank_pct{d}", f"N_valid{d}"])
+        logger.info("output: %d rows  dates=%d  stocks=%d hold days: %d\n" \
+                    "rank: gaussian_rank_mean=%.6f gaussian_rank_std=%.6f",
+                    len(df), df["trade_date"].n_unique(), df["stock_code"].n_unique(), d,
+                    df[f"gaussian_rank{d}"].mean(), df[f"gaussian_rank{d}"].std())
+    return df.with_columns(
+            [pl.col(c).cast(pl.Float32)
+             for c,t in df.schema.items()
+             if t == pl.Float64]
+        ).drop(["open", "cap", "industry", "limit_up", "limit_down", "one_line_up",
+                    "one_line_down", "open_limit_up", "suspend"])
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI: build target_y with per-day [industry, log(cap)] linear neutralization."""
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", force=True)
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db-path", default=ORIGIN_DB, type=Path)
+    ap.add_argument("--status", default=STATUS_DB, type=Path)
+    ap.add_argument("--price-limit", default=DEFAULT_PRICE_LIMIT, type=Path)
+    ap.add_argument("--entry-lag", default=1, type=int)
+    ap.add_argument("--shift-days", default=None, type=list[int], help="If is None, will fill with [3, 5, 10, 15, 20]")
+    ap.add_argument("--out", type=Path, default=DEFAULT_OUT,
+                    help="Defaults to data/target_y_neutralized.parquet")
+    args = ap.parse_args(argv)
+
+    out = compute_returns(args.db_path, args.status, args.price_limit, args.entry_lag, args.shift_days)
+    out.write_parquet(args.out, compression="zstd", compression_level=8)
+    logger.info("wrote %s (%.1f MB)", args.out, args.out.stat().st_size / 1e6)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

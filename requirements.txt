@@ -1,0 +1,17 @@
+akshare
+baostock
+polars
+pyarrow
+duckdb
+pandas
+numpy
+lightgbm
+xgboost
+catboost
+scipy
+optuna
+optuna_integration
+cvxpy
+matplotlib
+seaborn
+numba

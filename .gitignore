@@ -1,3 +1,7 @@
 *.pyc
 *.env
 data/*
+runs/*
+devlog.md
+*/deprecated
+tools/*

@@ -1,7 +1,7 @@
 """Shared polars operators for the GTJA-191 (国泰君安 191) factor library.
 
 These operators are the GTJA-paper analogues of the alpha101 helpers in
-``aurumq_rl.factors.alpha101._ops``. They share the same partition
+``src.factors.alpha101._ops``. They share the same partition
 conventions:
 
 * Time-series operators partition by ``stock_code`` (assume the panel is
@@ -9,7 +9,7 @@ conventions:
 * Cross-sectional operators partition by ``trade_date``.
 
 All operators are pure :class:`polars.Expr` builders — they do not
-eagerly evaluate. Compose with ``df.with_columns(...)``.
+eagerly evaluate. Compose with ``df.select(...)``.
 
 Semantics — important divergences from the WorldQuant/alpha101 conventions
 --------------------------------------------------------------------------
@@ -66,7 +66,7 @@ from __future__ import annotations
 import polars as pl
 
 # ---------------------------------------------------------------------------
-# Partition keys (must match aurumq_rl.factors.alpha101._ops)
+# Partition keys (must match src.factors.alpha101._ops)
 # ---------------------------------------------------------------------------
 
 TS_PART = "stock_code"
@@ -79,7 +79,7 @@ CS_PART = "trade_date"
 # Re-export safety helpers so gtja factors can use the same primitives.
 # Single source of truth lives in alpha101._ops to keep eps / clip
 # defaults consistent across both libraries.
-from aurumq_rl.factors.alpha101._ops import (  # noqa: E402, F401
+from src.factors.alpha101._ops import (  # noqa: E402, F401
     EPS_DIV,
     EPS_LOG,
     SAFE_POW_EXP_HI,
@@ -121,7 +121,6 @@ def ts_rank(col: pl.Expr, window: int) -> pl.Expr:
         return pl.lit(0.0, dtype=pl.Float64)
     raw = col.rolling_rank(window_size=window, method="average", min_samples=window)
     return (raw / float(window)).over(TS_PART).cast(pl.Float64)
-
 
 def mean(col: pl.Expr, window: int) -> pl.Expr:
     """Rolling arithmetic mean over ``window`` rows, per stock."""
@@ -205,7 +204,6 @@ def sma(col: pl.Expr, n: int, m: int = 1) -> pl.Expr:
     # 先转 null:ignore_nulls=True 跳过该行,输出当日缺失、后续自愈。
     col = pl.when(col.is_infinite() | col.is_nan()).then(None).otherwise(col)
     return col.ewm_mean(alpha=alpha, ignore_nulls=True).over(TS_PART).cast(pl.Float64)
-
 
 def wma(col: pl.Expr, window: int) -> pl.Expr:
     """GTJA ``WMA`` — linear weighted MA with weights ``[1, 2, …, n] / sum``.
@@ -334,10 +332,12 @@ def regbeta(y: pl.Expr, x: pl.Expr, window: int) -> pl.Expr:
     with the X/Y names swapped at the call site. Numerical agreement
     holds.
     """
+    x = pl.when(x.is_finite()).then(x).otherwise(None)
+    y = pl.when(y.is_finite()).then(y).otherwise(None)
     cov_xy = pl.rolling_cov(x, y, window_size=window, min_samples=window).over(TS_PART)
     var_x = x.rolling_var(window_size=window, min_samples=window).over(TS_PART)
     # Avoid div-by-zero when x is constant within the window.
-    safe_var = pl.when(var_x == 0).then(None).otherwise(var_x)
+    safe_var = pl.when(var_x.is_finite() & (var_x > 0)).then(var_x).otherwise(None)
     return (cov_xy / safe_var).cast(pl.Float64)
 
 

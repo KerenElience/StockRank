@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_gtja191
+from src.factors.registry import FactorEntry, register_gtja191
 
 from ._ops import (
     TS_PART,
@@ -56,15 +56,23 @@ from ._ops import (
 
 def gtja_141(panel: pl.DataFrame) -> pl.Series:
     """GTJA #141 — RANK(CORR(RANK(HIGH), RANK(MEAN(VOLUME,15)), 9)) * -1."""
-    df = panel.with_columns(
-        [
-            mean(pl.col("volume"), 15).alias("__mv15"),
-            rank(pl.col("high")).alias("__rh"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        mean(pl.col("volume"), 15).alias("__mv15"),
+        rank(pl.col("high")).alias("__rh"),
     )
-    df = df.with_columns(rank(pl.col("__mv15")).alias("__rmv"))
-    df = df.with_columns(corr(pl.col("__rh"), pl.col("__rmv"), 9).alias("__c"))
-    df = df.with_columns(rank(pl.col("__c")).alias("__r"))
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__rh"),
+        rank(pl.col("__mv15")).alias("__rmv"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        corr(pl.col("__rh"), pl.col("__rmv"), 9).alias("__c"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        rank(pl.col("__c")).alias("__r"),
+    )
     return df.select((pl.col("__r") * -1.0).alias("gtja_141")).to_series()
 
 
@@ -86,19 +94,17 @@ register_gtja191(
 
 def gtja_142(panel: pl.DataFrame) -> pl.Series:
     """GTJA #142 — Triple-rank acceleration product."""
-    df = panel.with_columns(
-        [
-            ts_rank(pl.col("close"), 10).alias("__tc"),
-            delta(delta(pl.col("close"), 1), 1).alias("__d2"),
-            ts_rank(pl.col("volume") / mean(pl.col("volume"), 20), 5).alias("__tv"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        ts_rank(pl.col("close"), 10).alias("__tc"),
+        delta(delta(pl.col("close"), 1), 1).alias("__d2"),
+        ts_rank(pl.col("volume") / mean(pl.col("volume"), 20), 5).alias("__tv"),
     )
-    df = df.with_columns(
-        [
-            rank(pl.col("__tc")).alias("__r1"),
-            rank(pl.col("__d2")).alias("__r2"),
-            rank(pl.col("__tv")).alias("__r3"),
-        ]
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        rank(pl.col("__tc")).alias("__r1"),
+        rank(pl.col("__d2")).alias("__r2"),
+        rank(pl.col("__tv")).alias("__r3"),
     )
     return df.select(
         (-1.0 * pl.col("__r1") * pl.col("__r2") * pl.col("__r3")).alias("gtja_142")
@@ -159,21 +165,21 @@ def gtja_143(panel: pl.DataFrame) -> pl.Series:
         .then(None)
         .otherwise(1.0)
     )
-    staged = panel.with_columns(factor.alias("__g143_factor"))
-    # Cumulative product per stock. Polars' cum_prod ignores nulls by carrying
-    # forward; we guard explicitly via fill_null(1.0) so the recursion's
-    # "carry forward" semantics on null/non-up days is exact.
-    staged = staged.with_columns(
-        pl.col("__g143_factor").fill_null(1.0).cum_prod().over(TS_PART).alias("__g143_cum")
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        factor.alias("__g143_factor"),
+        delayed.alias("__g143_delayed"),
     )
+    # Cumulative product per stock; fill_null carries non-up days forward.
     # First row per stock has no delayed close — leave null for consistency
     # with other "delay required" factors.
-    staged = staged.with_columns(
-        pl.when(delayed.is_null())
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.when(pl.col("__g143_delayed").is_null())
         .then(None)
-        .otherwise(pl.col("__g143_cum"))
+        .otherwise(pl.col("__g143_factor").fill_null(1.0).cum_prod().over(TS_PART))
         .alias("gtja_143")
-        .cast(pl.Float64)
+        .cast(pl.Float64),
     )
     return staged.select("gtja_143").to_series()
 
@@ -256,14 +262,22 @@ def gtja_146(panel: pl.DataFrame) -> pl.Series:
     """GTJA #146 — Daic115 variant: mean(part_ma,20) * part_ma / SMA(part-part_ma)^2."""
     pc = delay(pl.col("close"), 1)
     part = (pl.col("close") - pc) / pc
-    df = panel.with_columns(part.alias("__p"))
-    df = df.with_columns(sma(pl.col("__p"), 61, 2).alias("__sp"))
-    df = df.with_columns((pl.col("__p") - pl.col("__sp")).alias("__pm"))
-    df = df.with_columns(
-        [
-            mean(pl.col("__pm"), 20).alias("__m"),
-            sma((pl.col("__p") - pl.col("__pm")).pow(2), 61, 2).alias("__s"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        part.alias("__p"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__p"),
+        sma(pl.col("__p"), 61, 2).alias("__sp"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__p"),
+        (pl.col("__p") - pl.col("__sp")).alias("__pm"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__p"), pl.col("__pm"),
+        mean(pl.col("__pm"), 20).alias("__m"),
+        sma((pl.col("__p") - pl.col("__pm")).pow(2), 61, 2).alias("__s"),
     )
     expr = (pl.col("__m") * pl.col("__pm") / pl.col("__s")).alias("gtja_146")
     return df.select(expr).to_series()
@@ -295,11 +309,10 @@ def gtja_147(panel: pl.DataFrame) -> pl.Series:
     Direction: ``normal``. Quality flag: ``0``.
     """
     row_idx = pl.int_range(1, pl.len() + 1).over(TS_PART).cast(pl.Float64)
-    df = panel.with_columns(
-        [
-            mean(pl.col("close"), 12).alias("__mc"),
-            row_idx.alias("__row_idx"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        mean(pl.col("close"), 12).alias("__mc"),
+        row_idx.alias("__row_idx"),
     )
     expr = regbeta(pl.col("__mc"), pl.col("__row_idx"), 12).alias("gtja_147")
     return df.select(expr).to_series()
@@ -324,13 +337,16 @@ register_gtja191(
 
 def gtja_148(panel: pl.DataFrame) -> pl.Series:
     """GTJA #148 — (RANK(CORR(OPEN, SUM(MEAN(V,60),9), 6)) < RANK(OPEN-TSMIN(OPEN,14))) * -1."""
-    df = panel.with_columns(
-        [
-            corr(pl.col("open"), sum_(mean(pl.col("volume"), 60), 9), 6).alias("__c"),
-            (pl.col("open") - ts_min(pl.col("open"), 14)).alias("__d"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        corr(pl.col("open"), sum_(mean(pl.col("volume"), 60), 9), 6).alias("__c"),
+        (pl.col("open") - ts_min(pl.col("open"), 14)).alias("__d"),
     )
-    df = df.with_columns([rank(pl.col("__c")).alias("__r1"), rank(pl.col("__d")).alias("__r2")])
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        rank(pl.col("__c")).alias("__r1"),
+        rank(pl.col("__d")).alias("__r2"),
+    )
     expr = (
         pl.when(pl.col("__r1").is_null() | pl.col("__r2").is_null())
         .then(None)
@@ -384,9 +400,21 @@ def gtja_149(panel: pl.DataFrame) -> pl.Series:
     """
     # cross-section-mean proxy: per-day mean of close-return across stocks
     ret = pl.col("close") / delay(pl.col("close"), 1) - 1.0
-    df = panel.with_columns(ret.alias("__ret"))
-    bench = pl.col("__ret").mean().over("trade_date")
-    df = df.with_columns(bench.alias("__bench"))
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        ret.alias("__ret"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.when(pl.col("__ret").is_finite())
+        .then(pl.col("__ret"))
+        .otherwise(None)
+        .alias("__ret"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__ret"),
+        pl.col("__ret").mean().over("trade_date").alias("__bench"),
+    )
     expr = regbeta(pl.col("__ret"), pl.col("__bench"), 252).alias("gtja_149")
     return df.select(expr).to_series()
 
@@ -522,11 +550,10 @@ register_gtja191(
 
 def gtja_154(panel: pl.DataFrame) -> pl.Series:
     """GTJA #154 — Sign indicator: -1/0 of (vwap-min(vwap,16)) < CORR(vwap, MA(V,180), 18)."""
-    df = panel.with_columns(
-        [
-            (pl.col("vwap") - ts_min(pl.col("vwap"), 16)).alias("__a"),
-            corr(pl.col("vwap"), mean(pl.col("volume"), 180), 18).alias("__c"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        (pl.col("vwap") - ts_min(pl.col("vwap"), 16)).alias("__a"),
+        corr(pl.col("vwap"), mean(pl.col("volume"), 180), 18).alias("__c"),
     )
     expr = (
         pl.when(pl.col("__a").is_null() | pl.col("__c").is_null())
@@ -582,17 +609,15 @@ def gtja_156(panel: pl.DataFrame) -> pl.Series:
     a = pl.col("vwap") - delay(pl.col("vwap"), 5)
     b_inner = pl.col("open") * 0.15 + pl.col("low") * 0.85
     b = -delta(b_inner, 2) / b_inner
-    df = panel.with_columns(
-        [
-            decay_linear(a, 3).alias("__dla"),
-            decay_linear(b, 3).alias("__dlb"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        decay_linear(a, 3).alias("__dla"),
+        decay_linear(b, 3).alias("__dlb"),
     )
-    df = df.with_columns(
-        [
-            rank(pl.col("__dla")).alias("__r1"),
-            rank(pl.col("__dlb")).alias("__r2"),
-        ]
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        rank(pl.col("__dla")).alias("__r1"),
+        rank(pl.col("__dlb")).alias("__r2"),
     )
     expr = (pl.max_horizontal([pl.col("__r1"), pl.col("__r2")]) * -1.0).alias("gtja_156")
     return df.select(expr).to_series()
@@ -616,26 +641,31 @@ register_gtja191(
 
 def gtja_157(panel: pl.DataFrame) -> pl.Series:
     """GTJA #157 — TS_MIN of triple-rank-log + tsrank of delay(-ret,6)."""
-    df = panel.with_columns(
-        [
-            delta(pl.col("close") - 1.0, 5).alias("__d"),
-            (pl.col("close") / delay(pl.col("close"), 1) - 1.0).alias("__ret"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        delta(pl.col("close") - 1.0, 5).alias("__d"),
+        (pl.col("close") / delay(pl.col("close"), 1) - 1.0).alias("__ret"),
     )
-    df = df.with_columns(
-        [
-            rank(-1.0 * rank(pl.col("__d"))).alias("__rd"),
-        ]
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__ret"),
+        rank(-1.0 * rank(pl.col("__d"))).alias("__rd"),
     )
-    df = df.with_columns(rank(pl.col("__rd")).alias("__rrd"))
-    df = df.with_columns(ts_min(pl.col("__rrd"), 2).alias("__tm"))
-    df = df.with_columns(sum_(pl.col("__tm"), 1).alias("__sum"))
-    df = df.with_columns(rank(rank(log_(pl.col("__sum")))).alias("__lhs"))
-    df = df.with_columns(
-        [
-            ts_min(pl.col("__lhs"), 5).alias("__lhs_min"),
-            ts_rank(delay(-1.0 * pl.col("__ret"), 6), 5).alias("__rhs"),
-        ]
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__ret"),
+        rank(pl.col("__rd")).alias("__rrd"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__ret"),
+        ts_min(pl.col("__rrd"), 2).alias("__tm"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("__ret"),
+        rank(rank(log_(pl.col("__tm")))).alias("__lhs"),
+    )
+    df = df.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        ts_min(pl.col("__lhs"), 5).alias("__lhs_min"),
+        ts_rank(delay(-1.0 * pl.col("__ret"), 6), 5).alias("__rhs"),
     )
     expr = (pl.col("__lhs_min") + pl.col("__rhs")).alias("gtja_157")
     return df.select(expr).to_series()
@@ -686,12 +716,11 @@ def gtja_159(panel: pl.DataFrame) -> pl.Series:
     p2 = pl.min_horizontal([pl.col("low"), pc])
     p3 = pl.max_horizontal([pl.col("high"), pc])
     p1 = p3 - p2
-    df = panel.with_columns(
-        [
-            p1.alias("__p1"),
-            p2.alias("__p2"),
-            p3.alias("__p3"),
-        ]
+    df = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("close"),
+        p1.alias("__p1"),
+        p2.alias("__p2"),
+        p3.alias("__p3"),
     )
     a = (pl.col("close") - sum_(pl.col("__p2"), 6)) / sum_(pl.col("__p1"), 6) * 288.0
     b = (

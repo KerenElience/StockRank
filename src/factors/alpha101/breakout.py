@@ -7,14 +7,14 @@ All three carry ``direction='reverse'``.
 
 Each factor takes a sorted (``stock_code``, ``trade_date``) panel and
 returns a :class:`pl.Series`. Helpers come from
-:mod:`aurumq_rl.factors.alpha101._ops`.
+:mod:`src.factors.alpha101._ops`.
 """
 
 from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_alpha101
+from src.factors.registry import FactorEntry, register_alpha101
 
 from ._ops import (
     cs_rank,
@@ -134,29 +134,20 @@ def alpha095(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``breakout``
     """
-    # --- left side: rank(open - ts_min(open, 12)) -------------------------
-    left_input = pl.col("open") - ts_min(pl.col("open"), 12)
-
-    # --- right side: ts_rank(rank(corr(...))^5, 12) ----------------------
     hl2 = (pl.col("high") + pl.col("low")) / 2.0
-    sum_hl2_19 = ts_sum(hl2, 19)
-    sum_adv40_19 = ts_sum(pl.col("adv40"), 19)
-    corr = ts_corr(sum_hl2_19, sum_adv40_19, 13)
-
-    # Stage the corr column so we can cross-rank it, then re-stage the
-    # rank-pow-5 column for the second time-series rank.
-    staged = panel.with_columns(
-        left_input.alias("__a095_left"),
-        corr.alias("__a095_corr"),
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        (pl.col("open") - ts_min(pl.col("open"), 12)).alias("__a095_left"),
+        ts_corr(ts_sum(hl2, 19), ts_sum(pl.col("adv40"), 19), 13).alias("__a095_corr"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("__a095_left")).alias("__a095_left_rank"),
         cs_rank(pl.col("__a095_corr")).pow(5).alias("__a095_corr_rank5"),
     )
     right = ts_rank(pl.col("__a095_corr_rank5"), 12)
-    staged = staged.with_columns(right.alias("__a095_right"))
     expr = if_then_else(
-        pl.col("__a095_left_rank") < pl.col("__a095_right"),
+        pl.col("__a095_left_rank") < right,
         pl.lit(1.0),
         pl.lit(0.0),
     )

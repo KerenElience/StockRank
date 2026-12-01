@@ -48,7 +48,7 @@ from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
-    from aurumq_rl.factors.registry import FactorEntry  # noqa: F401
+    from src.factors.registry import FactorEntry  # noqa: F401
 
 
 # ---------------------------------------------------------------------------
@@ -360,7 +360,7 @@ def _try_import_registry(name: str) -> dict[str, FactorEntry]:
     try:
         import importlib
 
-        module = importlib.import_module(f"aurumq_rl.factors.{name}")
+        module = importlib.import_module(f"src.factors.{name}")
     except ImportError:
         return {}
     registry = getattr(module, "REGISTRY", None)

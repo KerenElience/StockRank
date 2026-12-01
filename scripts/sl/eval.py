@@ -1,8 +1,6 @@
-"""Path 1 eval metrics (spec §3).
+"""信号评估：IC 指标块与滚动训练评估入口。
 
-All metrics here are pure functions over polars DataFrames or numpy arrays.
-The CLI at the bottom is a thin wrapper that joins (predictions, target_y,
-realized_returns) and prints the metric block.
+组合绩效由 :mod:`backtest` 提供，默认使用缓冲调仓 + 市值区间 + 行业配额。
 """
 from __future__ import annotations
 
@@ -15,278 +13,165 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
-from scipy.stats import spearmanr
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
+
+from backtest import (BUFFER_HIGH, BUFFER_LOW, COST_RATE,
+                      SIZE_HI, SIZE_LO, SIZE_PANEL, buffer_eval)
 
 logger = logging.getLogger(__name__)
 
+LABLE_COL = ["ret_3", "ret_5", "ret_10", "ret_15", "ret_20",
+             "y_excess_3", "y_excess_5", "y_excess_10", "y_excess_15", "y_excess_20",
+             "gaussian_rank3", "gaussian_rank5", "gaussian_rank10", "gaussian_rank15", "gaussian_rank20"]
 
-# ------------------------------------------------------------------ #
-# Pure metric functions
-# ------------------------------------------------------------------ #
 
-def compute_mean_top50_proximity_excess(df: pl.DataFrame, top_k: int = 50) -> float:
-    """Mean across days of the daily mean-actual-y over top-k by score.
-
-    df: (trade_date, ts_code, score, actual_y). NaN actual_y rows excluded.
-    """
-    df = df.drop_nulls(["score", "actual_y"])
-    if len(df) == 0:
-        return 0.0
-    daily_means = (
-        df.sort(["trade_date", "score"], descending=[False, True])
-          .group_by("trade_date", maintain_order=True)
-          .head(top_k)
-          .group_by("trade_date", maintain_order=True)
-          .agg(pl.col("actual_y").mean().alias("topk_mean"))
+def daily_rank_ic(df: pl.DataFrame, pred_col: str = "pred",
+                  target_col: str = "target", date_col: str = "date",
+                  method: str = "spearman"):
+    """每日 Rank IC：预测值与未来收益的横截面 Spearman 相关。"""
+    df = df.drop_nulls(subset=[pred_col, target_col])
+    stats = df.group_by(date_col).agg(
+        pl.len().alias("n"),
+        pl.col(pred_col).n_unique().alias("n_pred"),
+        pl.col(target_col).n_unique().alias("n_target"),
     )
-    return float(daily_means["topk_mean"].mean())
-
-
-def compute_spearman(df: pl.DataFrame) -> float:
-    """Spearman rank correlation between score and actual_y across all rows."""
-    df = df.drop_nulls(["score", "actual_y"])
-    if len(df) < 2:
-        return 0.0
-    rho, _ = spearmanr(df["score"].to_numpy(), df["actual_y"].to_numpy())
-    if not np.isfinite(rho):
-        return 0.0
-    return float(rho)
-
-
-def compute_top50_hit_rates(df: pl.DataFrame, top_k: int = 50) -> dict[str, float]:
-    """Top-k hit decomposition (spec §3.3).
-
-    df must have columns: trade_date, ts_code, score, e1 (T+1 excess), e2, e3.
-    """
-    df = df.drop_nulls(["score", "e1", "e2", "e3"])
-    if len(df) == 0:
-        return {"top50_T1_hit_rate": 0.0, "top50_T13_hit_rate": 0.0, "top50_T1_avg_excess": 0.0}
-    topk = (
-        df.sort(["trade_date", "score"], descending=[False, True])
-          .group_by("trade_date", maintain_order=True)
-          .head(top_k)
+    valid_dates = stats.filter(
+        (pl.col("n") >= 3) &
+        (pl.col("n_pred") > 1) &
+        (pl.col("n_target") > 1)
+    ).select(date_col)
+    logger.info(f"有效截面日期数: {len(valid_dates)}/{len(stats)}")
+    df = df.join(valid_dates, on=date_col, how="inner")
+    ic = (
+        df.group_by(date_col)
+        .agg(pl.corr(pred_col, target_col, method=method).alias("ic"))
+        .sort(date_col)
     )
-    return {
-        "top50_T1_hit_rate": float((topk["e1"] > 0).mean()),
-        "top50_T13_hit_rate": float(((topk["e1"] > 0) | (topk["e2"] > 0) | (topk["e3"] > 0)).mean()),
-        "top50_T1_avg_excess": float(topk["e1"].mean()),
-    }
+    return ic.drop_nulls("ic")["ic"]
 
 
-def compute_ece_10bin(pred: np.ndarray, actual: np.ndarray) -> float:
-    """Expected Calibration Error binned to 10 quantiles of predictions.
-
-    For each prediction-quantile bin, compare bin's mean prediction vs bin's
-    mean actual. Weighted by bin size. Standard ECE definition.
-    """
-    pred = np.asarray(pred, dtype=np.float64)
-    actual = np.asarray(actual, dtype=np.float64)
-    mask = np.isfinite(pred) & np.isfinite(actual)
-    pred, actual = pred[mask], actual[mask]
-    if len(pred) < 10:
-        return 0.0
-
-    quantiles = np.quantile(pred, np.linspace(0, 1, 11))
-    quantiles[0] -= 1e-9
-    quantiles[-1] += 1e-9
-    bin_idx = np.digitize(pred, quantiles[1:-1], right=False)
-    n = len(pred)
-    ece = 0.0
-    for b in range(10):
-        in_bin = bin_idx == b
-        if not in_bin.any():
-            continue
-        ece += (in_bin.sum() / n) * abs(pred[in_bin].mean() - actual[in_bin].mean())
-    return float(ece)
-
-
-# ------------------------------------------------------------------ #
-# CLI
-# ------------------------------------------------------------------ #
-
-H1 = (dt.date(2025, 7, 1), dt.date(2025, 9, 30))
-H2 = (dt.date(2025, 10, 1), dt.date(2025, 12, 31))
-
-
-def _load_is_limit_up() -> pl.DataFrame | None:
-    """读 raw 面板的 BINARY_limit_up（当日 close vs 前收，不复权判定）→ is_limit_up。
-
-    判定与 build_feature_panel 同源（ohlcv_origin 现算），面板覆盖 2001~最新，
-    VAL/H1/H2 全窗口可用；面板不存在/缺列时返回 None（evaluate 退化为仅全市场）。
-    """
-    # parents[2] = 项目根（本文件在 scripts/p3/ 下）
-    p = Path(__file__).resolve().parents[2] / "data" / "p3_4070_long" / "feature_panel_raw.parquet"
-    if not p.exists():
-        return None
-    lf = pl.scan_parquet(p)
-    if "BINARY_limit_up" not in lf.collect_schema():
-        return None
-    return (
-        lf.select(["trade_date", "ts_code", "BINARY_limit_up"])
-        .collect()
-        .with_columns(
-            pl.col("BINARY_limit_up").cast(pl.Boolean).alias("is_limit_up")
-        )
-        .select(["trade_date", "ts_code", "is_limit_up"])
-    )
-
-
-def compute_top50_limit_split(df: pl.DataFrame, top_k: int = 50) -> dict:
-    """全市场每日 top-k by score → 按当日是否涨停拆两桶 → 各组日先均指标。
-
-    口径（2026-09 用户指定）：**先取全市场 top-k（不预滤任何组）再按组拆**——
-    回答"模型在可交易（非涨停）股票上的选股质量"。涨停 = 预测锚定日 T 已涨停
-    （次日无法按模型买入），与推理端剔除逻辑一致。
-
-    df 须含列: trade_date, ts_code, score, actual_y, e1, is_limit_up(布尔)。
-    每组指标: n_rows(行数) / n_dates(有样本的交易日数) /
-              mean_actual_y 与 mean_e1(每日组内均值 → 对日平均，与 primary 同口径) /
-              t1_hit_rate(组内行级 e1>0 占比)。
-    """
-    if df.is_empty() or "is_limit_up" not in df.columns:
-        return {"limit_up_top50": None, "non_limit_up_top50": None,
-                "limit_up_share_in_top50": None}
-    topk = (
-        df.sort(["trade_date", "score"], descending=[False, True])
-        .group_by("trade_date", maintain_order=True)
-        .head(top_k)
-    )
-
-    def _bucket(flag: bool) -> dict:
-        sub = topk.filter(pl.col("is_limit_up") == flag)
-        if sub.height == 0:
-            return {"n_rows": 0, "n_dates": 0,
-                    "mean_actual_y": 0.0, "mean_e1": 0.0, "t1_hit_rate": 0.0}
-        daily = sub.group_by("trade_date", maintain_order=True).agg(
-            pl.col("actual_y").mean().alias("m_y"),
-            pl.col("e1").mean().alias("m_e1"),
-        )
+def ic_summary(ic: pl.Series, periods_per_year=252):
+    """IC 汇总：均值、标准差、ICIR、年化 ICIR、t 值、胜率。"""
+    n = len(ic)
+    if n == 0:
         return {
-            "n_rows": int(sub.height),
-            "n_dates": int(daily.height),
-            "mean_actual_y": float(daily["m_y"].mean()),
-            "mean_e1": float(daily["m_e1"].mean()),
-            "t1_hit_rate": float((sub["e1"] > 0).mean()),
+            "IC mean": np.nan, "IC std": np.nan, "ICIR": np.nan,
+            "ICIR annual return": np.nan, "IC_t": np.nan, "IC win ratio": np.nan,
+            "window days": 0
         }
 
-    share = float(
-        topk.group_by("trade_date", maintain_order=True)
-        .agg(pl.col("is_limit_up").mean().alias("s"))["s"].mean()
-    )
+    mean_ic = ic.mean()
+    std_ic = ic.std(ddof=1)
+    n_eff = n * periods_per_year / 252
+    icir = (mean_ic / std_ic) if std_ic and std_ic != 0 else np.nan
+    t_value = mean_ic / (std_ic / np.sqrt(n_eff)) if std_ic and std_ic != 0 and n_eff > 1 else np.nan
+    win_rate = (ic > 0).mean()
+
     return {
-        "limit_up_top50": _bucket(True),
-        "non_limit_up_top50": _bucket(False),
-        "limit_up_share_in_top50": share,
+        "IC mean": mean_ic,
+        "IC std": std_ic,
+        "ICIR": icir,
+        "ICIR annual return": icir * np.sqrt(periods_per_year) if icir else np.nan,
+        "IC_t": t_value,
+        "IC win ratio": win_rate,
+        "window days": n,
     }
 
 
 def evaluate(
     predictions: pl.DataFrame,
-    target_y: pl.DataFrame,
-    realized: pl.DataFrame,
-    market: pl.DataFrame,
-    window: tuple[dt.date, dt.date],
-    top_k: int = 50,
+    target: Path,
+    target_col: str,
+    hold_days: int,
+    k: int = 50,
+    trend_window: int = 20,
+    trend_low: float = 0.5,
+    trend_exit: float | None = -0.02,
+    rebuy_return: float = 0.0,
+    trend_min_days: int = 0,
+    weight_path: Path | None = None,
 ) -> dict:
-    """Compute the §3 metric block on a (predictions, target_y) join over `window`.
-
-    Joins predictions ⨝ target_y on (trade_date, ts_code) inner; restricts
-    to ``window``. Computes T+1/T+2/T+3 excess returns inline for hit-rate.
-    Output: 全市场指标 + limit_up_split（全市场 top-k 按当日涨停拆组，面板可用时）。
-    """
-    lo, hi = window
-    pred_w = predictions.filter((pl.col("trade_date") >= lo) & (pl.col("trade_date") <= hi))
-    y_w = target_y.filter((pl.col("trade_date") >= lo) & (pl.col("trade_date") <= hi))
-    df = pred_w.join(y_w, on=["trade_date", "ts_code"], how="inner")
-    df = df.rename({"y": "actual_y"})
-    limit_df = _load_is_limit_up()
-    if limit_df is not None:
-        df = df.join(limit_df, on=["trade_date", "ts_code"], how="left").with_columns(
-            # 面板缺记录的行(理论只有停牌边界)保守归入非涨停桶
-            pl.col("is_limit_up").fill_null(False)
-        )
-
-    all_dates = realized.select("trade_date").unique().sort("trade_date").with_row_index("date_idx")
-    realized_w_idx = realized.join(all_dates, on="trade_date")
-    market_w_idx = market.join(all_dates, on="trade_date")
-
-    def _shift(rdf: pl.DataFrame, k: int, alias: str) -> pl.DataFrame:
-        return rdf.select(
-            (pl.col("date_idx") - k).alias("anchor_idx"),
-            pl.col("ts_code"),
-            pl.col("pct_chg_t_plus_1").alias(alias),
-        )
-
-    def _shift_market(mdf: pl.DataFrame, k: int, alias: str) -> pl.DataFrame:
-        return mdf.select(
-            (pl.col("date_idx") - k).alias("anchor_idx"),
-            pl.col("eq_weight_pct_chg_t_plus_1").alias(alias),
-        )
-
-    df = df.join(all_dates, on="trade_date").rename({"date_idx": "anchor_idx"})
-    df = df.join(_shift(realized_w_idx, 0, "pct_t_plus_1"), on=["anchor_idx", "ts_code"], how="left")
-    df = df.join(_shift(realized_w_idx, 1, "pct_t_plus_2"), on=["anchor_idx", "ts_code"], how="left")
-    df = df.join(_shift(realized_w_idx, 2, "pct_t_plus_3"), on=["anchor_idx", "ts_code"], how="left")
-    df = df.join(_shift_market(market_w_idx, 0, "market_t_plus_1"), on="anchor_idx", how="left")
-    df = df.join(_shift_market(market_w_idx, 1, "market_t_plus_2"), on="anchor_idx", how="left")
-    df = df.join(_shift_market(market_w_idx, 2, "market_t_plus_3"), on="anchor_idx", how="left")
-    df = df.with_columns(
-        (pl.col("pct_t_plus_1") - pl.col("market_t_plus_1")).alias("e1"),
-        (pl.col("pct_t_plus_2") - pl.col("market_t_plus_2")).alias("e2"),
-        (pl.col("pct_t_plus_3") - pl.col("market_t_plus_3")).alias("e3"),
-    )
-
-    df = df.drop_nulls(["e1", "e2", "e3", "actual_y", "score"])
-
-    primary = compute_mean_top50_proximity_excess(df, top_k=top_k)
-    spearman = compute_spearman(df)
-    hit = compute_top50_hit_rates(df, top_k=top_k)
-    ece = compute_ece_10bin(df["score"].to_numpy(), df["actual_y"].to_numpy())
-    split = compute_top50_limit_split(df, top_k=top_k)
-
+    """信号指标块 + 缓冲调仓组合绩效块。"""
+    start_time, end_time = predictions["trade_date"].min(), predictions["trade_date"].max()
+    target_y = pl.scan_parquet(target).select(LABLE_COL + ["trade_date", "stock_code"]).filter(
+        pl.col("trade_date").is_between(start_time, end_time)
+    ).collect()
+    df = predictions.join(target_y, on=["trade_date", "stock_code"], how="left")
+    ppy = 252 / hold_days
+    ic = daily_rank_ic(df, pred_col="score", target_col=target_col, date_col="trade_date")
+    summary = ic_summary(ic, periods_per_year=ppy)
+    portfolio = buffer_eval(df, k, trend_window=trend_window, trend_low=trend_low,
+                            trend_exit=trend_exit,
+                            rebuy_return=rebuy_return,
+                            trend_min_days=trend_min_days,
+                            weight_path=weight_path)
     return {
         "n_rows": len(df),
         "n_dates": df["trade_date"].n_unique(),
-        "primary_mean_top50_proximity_excess": primary,
-        "spearman": spearman,
-        "ece_10bin": ece,
-        **hit,
-        "limit_up_split": split,
+        "summary": summary,
+        "portfolio config": {
+            "scheme": f"buffer {BUFFER_HIGH:.2f}/{BUFFER_LOW:.2f}",
+            "rebalance": "daily",
+            "top_k": k,
+            "size_band": [SIZE_LO, SIZE_HI],
+            "size_panel": str(SIZE_PANEL),
+            "cost_rate": COST_RATE,
+            "trend": ({"window": trend_window, "low": trend_low,
+                       "exit": trend_exit} if trend_window else None),
+            "rebuy_return": rebuy_return,
+            "trend_min_days": trend_min_days,
+        },
+        "portfolio days": portfolio["periods"],
+        "portfolio turnover per day": portfolio["turnover_per_day"],
+        "portfolio position mean": portfolio["position_mean"],
+        "portfolio invested mean": portfolio["invested_mean"],
+        "portfolio holdings": {"mean": portfolio["holdings_mean"],
+                               "min": portfolio["holdings_min"],
+                               "max": portfolio["holdings_max"]},
+        "portfolio gross return": portfolio["gross"],
+        "portfolio net return": portfolio["net"],
+        "portfolio benchmark return": portfolio["benchmark"],
+        "portfolio excess annual": portfolio["excess_annual"],
+        "portfolio net excess return": portfolio["excess_annual"],
+        "portfolio excess overlay": portfolio["excess_overlay"],
+        "portfolio information ratio": portfolio["information_ratio"],
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI: print eval metrics for a predictions parquet on H1 and H2."""
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s", force=True)
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s [%(levelname)s] %(message)s", force=True)
     ap = argparse.ArgumentParser()
     ap.add_argument("--predictions", required=True, type=Path,
-                    help="Parquet with (trade_date, ts_code, score) columns")
-    ap.add_argument("--bundle", default="data/p3_4070_long", type=Path)
+                    help="Parquet with (trade_date, stock_code, score) columns")
+    ap.add_argument("--target", default=None, type=Path, required=True)
+    ap.add_argument("--target-col", default=None, type=str)
+    ap.add_argument("--hold-days", default=10, type=int, choices=[3, 5, 10, 15, 20])
     ap.add_argument("--top-k", type=int, default=50)
+    ap.add_argument("--rebuy-return", type=float, default=0.0,
+                    help="降仓后市场单日涨幅超过该值即恢复满仓，0 表示关闭")
+    ap.add_argument("--trend-min-days", type=int, default=0,
+                    help="趋势信号至少需要的交易日数，0 表示允许部分窗口")
     ap.add_argument("--out", type=Path, default=None,
                     help="Optional JSON output of the metric blocks")
+    ap.add_argument("--weights-out", type=Path, default=None,
+                    help="组合权重 pickle 写出路径")
     args = ap.parse_args(argv)
 
     predictions = pl.read_parquet(args.predictions)
-    target_y = pl.read_parquet(args.bundle / "target_y.parquet")
-    realized = pl.read_parquet(args.bundle / "realized_returns.parquet").select(
-        ["trade_date", "ts_code", "pct_chg_t_plus_1"]
-    )
-    market = pl.read_parquet(args.bundle / "market_returns.parquet").select(
-        ["trade_date", "eq_weight_pct_chg_t_plus_1"]
-    )
-
-    h1 = evaluate(predictions, target_y, realized, market, H1, args.top_k)
-    h2 = evaluate(predictions, target_y, realized, market, H2, args.top_k)
-
-    out = {"H1": h1, "H2": h2}
+    out = evaluate(predictions, args.target, args.target_col, args.hold_days,
+                   args.top_k, rebuy_return=args.rebuy_return,
+                   trend_min_days=args.trend_min_days,
+                   weight_path=args.weights_out)
     print(json.dumps(out, indent=2, default=str))
-
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(out, indent=2, default=str))
         logger.info("wrote %s", args.out)
     return 0
+
 
 if __name__ == "__main__":
     sys.exit(main())

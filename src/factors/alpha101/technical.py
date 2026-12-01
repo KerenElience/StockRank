@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_alpha101
+from src.factors.registry import FactorEntry, register_alpha101
 
 from ._ops import (
     cs_rank,
@@ -66,29 +66,24 @@ def alpha092(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``technical``
     """
-    # --- left branch: ts_rank(decay(flag, 15), 19) ------------------------
     flag = if_then_else(
         (pl.col("high") + pl.col("low")) / 2.0 + pl.col("close") < pl.col("low") + pl.col("open"),
         pl.lit(1.0),
         pl.lit(0.0),
     )
-    left_inner = ts_decay_linear(flag, 15)
-    left = ts_rank(left_inner, 19)
-
-    # --- right branch: ts_rank(decay(corr(rank(low), rank(adv30), 8), 7), 7) ---
-    # Stage the rank columns first because cs_rank uses CS partition while
-    # ts_corr uses TS partition.
-    staged = panel.with_columns(
+    left = ts_rank(ts_decay_linear(flag, 15), 19)
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         cs_rank(pl.col("low")).alias("__a092_rk_low"),
         cs_rank(pl.col("adv30")).alias("__a092_rk_adv30"),
-    )
-    corr8 = ts_corr(pl.col("__a092_rk_low"), pl.col("__a092_rk_adv30"), 8)
-    right_inner = ts_decay_linear(corr8, 7)
-    right = ts_rank(right_inner, 7)
-
-    # Materialise both branches and take element-wise min.
-    staged = staged.with_columns(
         left.alias("__a092_left"),
+    )
+    right = ts_rank(
+        ts_decay_linear(
+            ts_corr(pl.col("__a092_rk_low"), pl.col("__a092_rk_adv30"), 8), 7), 7)
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("__a092_left"),
         right.alias("__a092_right"),
     )
     expr = pl.min_horizontal(pl.col("__a092_left"), pl.col("__a092_right"))

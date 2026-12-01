@@ -460,9 +460,13 @@ def cs_scale(col: pl.Expr, scale: float = 1.0) -> pl.Expr:
     WorldQuant ``scale(x, a)`` semantics: ``a * x / sum(|x|)`` per
     cross-section. Useful for portfolio-style alphas where you want unit
     gross exposure each day.
+
+    NaN / ±Inf are treated as missing before the cross-section sum — a single
+    non-finite value otherwise poisons the denominator for the entire day.
     """
-    abs_sum = col.abs().sum().over(CS_PART)
-    return (col * scale) / abs_sum
+    clean = pl.when(col.is_finite()).then(col).otherwise(None)
+    abs_sum = clean.abs().sum().over(CS_PART)
+    return (clean * scale) / abs_sum
 
 
 def ind_neutralize(col: pl.Expr, group: str | pl.Expr) -> pl.Expr:
@@ -471,10 +475,14 @@ def ind_neutralize(col: pl.Expr, group: str | pl.Expr) -> pl.Expr:
     ``group`` may be either a column name (``str``) or a pre-built
     :class:`pl.Expr`. The resulting series satisfies
     ``sum(out) ≈ 0`` within every ``(trade_date, group)`` cell.
+
+    NaN / ±Inf are treated as missing before the group mean — one bad value
+    otherwise propagates to every member of its group.
     """
+    clean = pl.when(col.is_finite()).then(col).otherwise(None)
     group_expr = pl.col(group) if isinstance(group, str) else group
     # Build the partition list explicitly so polars sees both keys.
-    return col - col.mean().over([pl.col(CS_PART), group_expr])
+    return clean - clean.mean().over([pl.col(CS_PART), group_expr])
 
 
 # ---------------------------------------------------------------------------

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_alpha101
+from src.factors.registry import FactorEntry, register_alpha101
 
 from ._ops import (
     cs_rank,
@@ -58,7 +58,10 @@ def alpha001(panel: pl.DataFrame) -> pl.Series:
     )
     sq = signed_power(cond_input, 2.0)
     arg = ts_argmax(sq, 5)
-    staged = panel.with_columns(arg.alias("__a001_arg"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        arg.alias("__a001_arg"),
+    )
     return staged.select((cs_rank(pl.col("__a001_arg")) - 0.5).alias("alpha001")).to_series()
 
 
@@ -127,7 +130,10 @@ def alpha018(panel: pl.DataFrame) -> pl.Series:
     body_std = ts_std(body.abs(), 5)
     corr = ts_corr_safe(pl.col("close"), pl.col("open"), 10)
     inner = body_std + body + corr
-    staged = panel.with_columns(inner.alias("__a018_inner"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        inner.alias("__a018_inner"),
+    )
     return staged.select((-1.0 * cs_rank(pl.col("__a018_inner"))).alias("alpha018")).to_series()
 
 
@@ -158,20 +164,16 @@ def alpha034(panel: pl.DataFrame) -> pl.Series:
     """
     ratio = ts_std(pl.col("returns"), 2) / ts_std(pl.col("returns"), 5)
     delta_close = delta(pl.col("close"), 1)
-    staged = panel.with_columns(
-        ratio.alias("__a034_ratio"),
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        (pl.when(ratio.is_finite()).then(ratio).otherwise(1.0)).alias("__a034_ratio"),
         delta_close.alias("__a034_d"),
     )
-    # STHSF: replace inf and NaN in ratio with 1 — match by clipping
-    # non-finite to a value that ranks neutrally.
-    staged = staged.with_columns(
-        pl.when(pl.col("__a034_ratio").is_finite())
-        .then(pl.col("__a034_ratio"))
-        .otherwise(1.0)
-        .alias("__a034_ratio")
-    )
     inner = 2.0 - cs_rank(pl.col("__a034_ratio")) - cs_rank(pl.col("__a034_d"))
-    staged = staged.with_columns(inner.alias("__a034_inner"))
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        inner.alias("__a034_inner"),
+    )
     return staged.select(cs_rank(pl.col("__a034_inner")).alias("alpha034")).to_series()
 
 
@@ -202,7 +204,8 @@ def alpha040(panel: pl.DataFrame) -> pl.Series:
     """
     std_h = ts_std(pl.col("high"), 10)
     corr_hv = ts_corr_safe(pl.col("high"), pl.col("volume"), 10)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         std_h.alias("__a040_std"),
         corr_hv.alias("__a040_corr"),
     )
@@ -230,7 +233,10 @@ def alpha_custom_skew_reversal(panel: pl.DataFrame) -> pl.Series:
     Category: ``volatility``
     """
     skew = ts_skew(pl.col("returns"), 20)
-    staged = panel.with_columns(skew.alias("__a_skew_rev"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        skew.alias("__a_skew_rev"),
+    )
     return staged.select(
         (-1.0 * cs_rank(pl.col("__a_skew_rev"))).alias("alpha_custom_skew_reversal")
     ).to_series()
@@ -255,14 +261,17 @@ def alpha_custom_kurt_filter(panel: pl.DataFrame) -> pl.Series:
     Category: ``volatility``
     """
     kurt = ts_kurt(pl.col("returns"), 20)
-    staged = panel.with_columns(kurt.alias("__a_kurt_filter"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        kurt.alias("__a_kurt_filter"),
+    )
     return staged.select(
         (-1.0 * cs_rank(pl.col("__a_kurt_filter"))).alias("alpha_custom_kurt_filter")
     ).to_series()
 
 
 _ENTRIES_EXTRA: tuple[FactorEntry, ...] = (
-    FactorEntry(
+    FactorEntry( 
         id="alpha018",
         impl=alpha018,
         direction="reverse",

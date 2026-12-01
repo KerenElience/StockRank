@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_gtja191
+from src.factors.registry import FactorEntry, register_gtja191
 
 from ._ops import (
     abs_,
@@ -48,16 +48,26 @@ def gtja_061(panel: pl.DataFrame) -> pl.Series:
     """
     arm1_inner = decay_linear(delta(pl.col("vwap"), 1), 12)
     cor = corr(pl.col("low"), mean(pl.col("volume"), 80), 8)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         arm1_inner.alias("__g061_a1"),
         cor.alias("__g061_c"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("__g061_a1")).alias("__g061_r1"),
         rank(pl.col("__g061_c")).alias("__g061_rc"),
     )
-    staged = staged.with_columns(decay_linear(pl.col("__g061_rc"), 17).alias("__g061_a2_inner"))
-    staged = staged.with_columns(rank(pl.col("__g061_a2_inner")).alias("__g061_r2"))
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("__g061_r1"),
+        decay_linear(pl.col("__g061_rc"), 17).alias("__g061_a2_inner"),
+    )
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("__g061_r1"),
+        rank(pl.col("__g061_a2_inner")).alias("__g061_r2"),
+    )
     return staged.select(
         pl.max_horizontal(pl.col("__g061_r1"), pl.col("__g061_r2"))
         .alias("gtja_061")
@@ -89,7 +99,10 @@ def gtja_062(panel: pl.DataFrame) -> pl.Series:
     Category: ``volume_price``
     """
     turn_proxy = pl.col("amount") / pl.col("cap")
-    staged = panel.with_columns(rank(turn_proxy).alias("__g062_rt"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("high"),
+        rank(turn_proxy).alias("__g062_rt"),
+    )
     return staged.select(
         (-1.0 * corr(pl.col("high"), pl.col("__g062_rt"), 5)).alias("gtja_062").cast(pl.Float64)
     ).to_series()
@@ -139,22 +152,30 @@ def gtja_064(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("vwap")).alias("__g064_rw"),
         rank(pl.col("volume")).alias("__g064_rv"),
         rank(pl.col("close")).alias("__g064_rc"),
         rank(mean(pl.col("volume"), 60)).alias("__g064_rmv"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         corr(pl.col("__g064_rw"), pl.col("__g064_rv"), 4).alias("__g064_c1"),
         corr(pl.col("__g064_rc"), pl.col("__g064_rmv"), 4).alias("__g064_c2"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         decay_linear(pl.col("__g064_c1"), 4).alias("__g064_a1_inner"),
         ts_max(pl.col("__g064_c2"), 13).alias("__g064_a2_max"),
     )
-    staged = staged.with_columns(decay_linear(pl.col("__g064_a2_max"), 14).alias("__g064_a2_inner"))
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("__g064_a1_inner"),
+        decay_linear(pl.col("__g064_a2_max"), 14).alias("__g064_a2_inner"),
+    )
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("__g064_a1_inner")).alias("__g064_r1"),
         rank(pl.col("__g064_a2_inner")).alias("__g064_r2"),
     )
@@ -365,10 +386,18 @@ def gtja_073(panel: pl.DataFrame) -> pl.Series:
     arm1 = -1.0 * ts_rank(arm1_inner, 5)
     c2 = corr(pl.col("vwap"), mean(pl.col("volume"), 30), 4)
     arm2_inner = decay_linear(c2, 3)
-    staged = panel.with_columns(arm2_inner.alias("__g073_a2_inner"))
-    staged = staged.with_columns(rank(pl.col("__g073_a2_inner")).alias("__g073_r2"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        arm1.alias("__g073_a1"),
+        arm2_inner.alias("__g073_a2_inner"),
+    )
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("__g073_a1"),
+        rank(pl.col("__g073_a2_inner")).alias("__g073_r2"),
+    )
     return staged.select(
-        (arm1 - pl.col("__g073_r2")).alias("gtja_073").cast(pl.Float64)
+        (pl.col("__g073_a1") - pl.col("__g073_r2")).alias("gtja_073").cast(pl.Float64)
     ).to_series()
 
 
@@ -393,15 +422,19 @@ def gtja_074(panel: pl.DataFrame) -> pl.Series:
     """
     weighted = pl.col("low") * 0.35 + pl.col("vwap") * 0.65
     arm1_corr = corr(sum_(weighted, 20), sum_(mean(pl.col("volume"), 40), 20), 7)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         arm1_corr.alias("__g074_c1"),
         rank(pl.col("vwap")).alias("__g074_rw"),
         rank(pl.col("volume")).alias("__g074_rv"),
     )
-    staged = staged.with_columns(
-        corr(pl.col("__g074_rw"), pl.col("__g074_rv"), 6).alias("__g074_c2")
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("__g074_c1"),
+        corr(pl.col("__g074_rw"), pl.col("__g074_rv"), 6).alias("__g074_c2"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("__g074_c1")).alias("__g074_r1"),
         rank(pl.col("__g074_c2")).alias("__g074_r2"),
     )
@@ -488,11 +521,13 @@ def gtja_077(panel: pl.DataFrame) -> pl.Series:
     arm1_inner = decay_linear(inner1, 20)
     cor = corr(mid, mean(pl.col("volume"), 40), 3)
     arm2_inner = decay_linear(cor, 6)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         arm1_inner.alias("__g077_a1"),
         arm2_inner.alias("__g077_a2"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("__g077_a1")).alias("__g077_r1"),
         rank(pl.col("__g077_a2")).alias("__g077_r2"),
     )

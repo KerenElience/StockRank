@@ -1,0 +1,101 @@
+"""缓冲调仓参数对比：缓冲阈值、持仓数、多来源分数融合。"""
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import logging
+import sys
+from pathlib import Path
+
+import polars as pl
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
+
+from backtest import (SIZE_HI, SIZE_LO, SIZE_PANEL, Backtester,
+                      BufferScheme, Market, ReturnLoader, build_market, yearly_stats)
+from scripts.data.parse import ORIGIN_DB, STATUS_DB
+from train_common import KEY_COL
+
+logger = logging.getLogger(__name__)
+
+BUFFER_GRID = [(0.95, 0.85), (0.90, 0.80), (0.90, 0.75), (0.85, 0.75)]
+TOP_K_GRID = (30, 50)
+
+
+def load_scores(paths: list[Path]) -> pl.DataFrame:
+    frames = []
+    for path in paths:
+        frame = pl.read_parquet(path).select(KEY_COL + ["score"])
+        frames.append(frame.with_columns(
+            (pl.col("score").rank() / pl.len()).over("trade_date").alias("rank_pct")))
+    stacked = pl.concat(frames)
+    return stacked.group_by(KEY_COL).agg(
+        pl.col("rank_pct").mean().alias("score"))
+
+
+def build_variants(market: Market, args) -> list[tuple[str, object]]:
+    return [
+        (f"buf{high:.2f}/{low:.2f} t{top_k}",
+         BufferScheme(market, top_k, high, low,
+                      size_lo=args.size_lo, size_hi=args.size_hi))
+        for top_k in TOP_K_GRID for high, low in BUFFER_GRID
+    ]
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--predictions", required=True, nargs="+", type=Path)
+    ap.add_argument("--start", default=dt.date(2019, 1, 1), type=dt.date.fromisoformat)
+    ap.add_argument("--end", default=dt.date(2025, 12, 31), type=dt.date.fromisoformat)
+    ap.add_argument("--cost-rate", default=0.0015, type=float)
+    ap.add_argument("--size-panel", default=SIZE_PANEL, type=Path)
+    ap.add_argument("--size-lo", default=SIZE_LO, type=float)
+    ap.add_argument("--size-hi", default=SIZE_HI, type=float)
+    ap.add_argument("--out", default=None, type=Path)
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    logging.basicConfig(level=logging.INFO,
+                        format="%(asctime)s [%(levelname)s] %(message)s",
+                        force=True)
+    args = parse_args(argv)
+
+    rets = ReturnLoader(args.start, args.end, status_db=STATUS_DB,
+                        size_panel=args.size_panel, industry_db=ORIGIN_DB).frame()
+    scores = load_scores(args.predictions)
+    market = build_market(scores, rets)
+    logger.info("矩阵 %d 日 × %d 只，信号源 %d 个",
+                len(market.dates), len(market.codes), len(args.predictions))
+
+    rows = {}
+    for name, scheme in build_variants(market, args):
+        backtest = Backtester(market, scheme, args.cost_rate)
+        frame = backtest.run(args.start, args.end)
+        rows[name] = {**backtest.summarize(frame),
+                      "by_year": yearly_stats(frame)}
+        if args.out:
+            args.out.mkdir(parents=True, exist_ok=True)
+            frame.write_parquet(args.out / f"periods_{name.replace('/', '_')}.parquet")
+
+    print("%-16s %10s %10s %10s %8s %8s %9s %8s %7s"
+          % ("variant", "gross_ann", "net_ann", "excess_ann", "ex_IR", "sharpe",
+             "maxDD", "turn", "hold"))
+    for name, m in rows.items():
+        print("%-16s %9.2f%% %9.2f%% %9.2f%% %8.3f %8.3f %8.2f%% %8.3f %7.1f"
+              % (name, 100 * m["gross"]["annual return"], 100 * m["net"]["annual return"],
+                 100 * m["excess_annual"], m["information_ratio"],
+                 m["net"]["sharpe"], 100 * m["net"]["Maximum drawdown"],
+                 m["turnover_per_day"], m["holdings_mean"]))
+
+    if args.out:
+        (args.out / "summary.json").write_text(
+            json.dumps(rows, indent=2, default=str), encoding="utf-8")
+        logger.info("结果写入 %s", args.out)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

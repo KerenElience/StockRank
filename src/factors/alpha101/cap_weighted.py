@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_alpha101
+from src.factors.registry import FactorEntry, register_alpha101
 
 from ._ops import (
     CS_PART,
@@ -86,15 +86,15 @@ def alpha056(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``cap_weighted``
     """
-    inner_ratio = ts_sum(pl.col("returns"), 10) / ts_sum(ts_sum(pl.col("returns"), 2), 3)
-    staged = panel.with_columns(
-        inner_ratio.alias("__a056_ratio"),
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        (ts_sum(pl.col("returns"), 10)
+         / ts_sum(ts_sum(pl.col("returns"), 2), 3)).alias("__a056_ratio"),
         (pl.col("returns") * pl.col("cap")).alias("__a056_dollar"),
     )
     return staged.select(
-        (-1.0 * cs_rank(pl.col("__a056_ratio")) * cs_rank(pl.col("__a056_dollar"))).alias(
-            "alpha056"
-        )
+        (-1.0 * cs_rank(pl.col("__a056_ratio"))
+         * cs_rank(pl.col("__a056_dollar"))).alias("alpha056")
     ).to_series()
 
 

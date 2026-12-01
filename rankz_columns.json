@@ -1,0 +1,4 @@
+{
+  "pass_cols": ["pe_missing", "dv_missing", "adj_event"],
+  "pass_prefix": ["mkt_"]
+}

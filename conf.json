@@ -4,14 +4,16 @@
         {
             "olhcv_origin": "data/ohlcv_origin.duckdb",
             "olhcv_qfq": "data/ohlcv_qfq.duckdb",
-            "olhcv_hfq": "data/ohlcv_hfq.duckdb"
+            "olhcv_hfq": "data/ohlcv_hfq.duckdb",
+            "share_status": "data/share_status.duckdb"
         }
     },
     {
         "feature":
         {
-            "raw_factor_panel": "data/factors/feature_panel_raw.parquet",
-            "rankz_factor_panel": "data/factors/feature_panel_clean.parquet"
+            "raw_factor_panel": "data/factors/rawpanel_by_year",
+            "rankz_factor_panel": "data/factors/cleanpanel_by_year",
+            "valuation_limit_panel": "data/factors/valuation_limit.parquet"
         }
     }
 ]

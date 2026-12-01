@@ -8,17 +8,16 @@ formula-only reference — code is NOT vendored). The Guotai Junan 2017
 paper (refs/gtja191/wpwp__Alpha-101-GTJA-191/) is the original source.
 
 When a polars expression mixes a TS partition (``stock_code``) and a CS
-partition (``trade_date``), we materialise the inner result with
-``with_columns(...)`` before applying the outer partition — polars
-cannot reliably nest different ``over(...)`` partitions inside one
-expression.
+partition (``trade_date``), we materialise the inner result with a narrow
+``select(...)`` before applying the outer partition — polars cannot
+reliably nest different ``over(...)`` partitions inside one expression.
 """
 
 from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_gtja191
+from src.factors.registry import FactorEntry, register_gtja191
 
 from ._ops import (
     abs_,
@@ -62,11 +61,13 @@ def gtja_001(panel: pl.DataFrame) -> pl.Series:
     rv = delta(log_(pl.col("volume")), 1)
     rret = (pl.col("close") - pl.col("open")) / pl.col("open")
     # Stage TS-partitioned columns before applying CS-partitioned rank
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rv.alias("__g001_dlv"),
         rret.alias("__g001_ret"),
     )
-    staged = staged.with_columns(
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("__g001_dlv")).alias("__g001_rv"),
         rank(pl.col("__g001_ret")).alias("__g001_rret"),
     )
@@ -192,12 +193,14 @@ def gtja_005(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_rank(pl.col("volume"), 5).alias("__g005_tv"),
         ts_rank(pl.col("high"), 5).alias("__g005_th"),
     )
-    staged = staged.with_columns(
-        corr(pl.col("__g005_tv"), pl.col("__g005_th"), 5).alias("__g005_c")
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        corr(pl.col("__g005_tv"), pl.col("__g005_th"), 5).alias("__g005_c"),
     )
     return staged.select(
         (-1.0 * ts_max(pl.col("__g005_c"), 3)).alias("gtja_005").cast(pl.Float64)
@@ -224,7 +227,10 @@ def gtja_006(panel: pl.DataFrame) -> pl.Series:
     """
     val = pl.col("open") * 0.85 + pl.col("high") * 0.15
     sgn = sign_(delta(val, 4))
-    staged = panel.with_columns(sgn.alias("__g006_sgn"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        sgn.alias("__g006_sgn"),
+    )
     return staged.select(
         (-1.0 * rank(pl.col("__g006_sgn"))).alias("gtja_006").cast(pl.Float64)
     ).to_series()
@@ -250,7 +256,8 @@ def gtja_007(panel: pl.DataFrame) -> pl.Series:
     Category: ``volume_price``
     """
     diff = pl.col("vwap") - pl.col("close")
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         ts_max(diff, 3).alias("__g007_max"),
         ts_min(diff, 3).alias("__g007_min"),
         delta(pl.col("volume"), 3).alias("__g007_dv"),
@@ -285,7 +292,10 @@ def gtja_008(panel: pl.DataFrame) -> pl.Series:
     Category: ``momentum``
     """
     val = -1.0 * (pl.col("high") + pl.col("low")) * 0.1 + pl.col("vwap") * 0.8
-    staged = panel.with_columns(delta(val, 4).alias("__g008_d"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        delta(val, 4).alias("__g008_d"),
+    )
     return staged.select(rank(pl.col("__g008_d")).alias("gtja_008").cast(pl.Float64)).to_series()
 
 
@@ -340,7 +350,10 @@ def gtja_010(panel: pl.DataFrame) -> pl.Series:
     cond_branch = ifelse(ret < 0.0, std_(ret, 20), pl.col("close"))
     inner = cond_branch * cond_branch
     floored = pl.max_horizontal(inner, pl.lit(5.0))
-    staged = panel.with_columns(floored.alias("__g010_inner"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        floored.alias("__g010_inner"),
+    )
     return staged.select(
         rank(pl.col("__g010_inner")).alias("gtja_010").cast(pl.Float64)
     ).to_series()
@@ -390,7 +403,8 @@ def gtja_012(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``mean_reversion``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         (pl.col("open") - mean(pl.col("vwap"), 10)).alias("__g012_o"),
         abs_(pl.col("close") - pl.col("vwap")).alias("__g012_d"),
     )
@@ -482,14 +496,19 @@ def gtja_016(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``volume_price``
     """
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         rank(pl.col("volume")).alias("__g016_rv"),
         rank(pl.col("vwap")).alias("__g016_rw"),
     )
-    staged = staged.with_columns(
-        corr(pl.col("__g016_rv"), pl.col("__g016_rw"), 5).alias("__g016_c")
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        corr(pl.col("__g016_rv"), pl.col("__g016_rw"), 5).alias("__g016_c"),
     )
-    staged = staged.with_columns(rank(pl.col("__g016_c")).alias("__g016_r"))
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        rank(pl.col("__g016_c")).alias("__g016_r"),
+    )
     return staged.select(
         (-1.0 * ts_max(pl.col("__g016_r"), 5)).alias("gtja_016").cast(pl.Float64)
     ).to_series()
@@ -525,8 +544,14 @@ def gtja_017(panel: pl.DataFrame) -> pl.Series:
     Category: ``momentum``
     """
     inner = pl.col("vwap") - ts_max(pl.col("vwap"), 15)
-    staged = panel.with_columns(inner.alias("__g017_inner"))
-    staged = staged.with_columns(rank(pl.col("__g017_inner")).alias("__g017_r"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("close"),
+        inner.alias("__g017_inner"),
+    )
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"), pl.col("close"),
+        rank(pl.col("__g017_inner")).alias("__g017_r"),
+    )
     return staged.select(
         safe_pow_clip(pl.col("__g017_r"), delta(pl.col("close"), 5))
         .alias("gtja_017")

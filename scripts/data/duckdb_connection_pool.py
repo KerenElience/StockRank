@@ -10,7 +10,7 @@ import pandas as pd
 from contextlib import contextmanager
 from typing import Optional
 from pathlib import Path
-from data import DB_PATH
+from parse import ORIGIN_DB
 
 import logging
 
@@ -33,7 +33,7 @@ class DuckDBConnectionManager:
 
     def __new__(cls, duckdb_path: str = None):
         if duckdb_path is None:
-            duckdb_path = DB_PATH
+            duckdb_path = ORIGIN_DB
         normalized_path = str(Path(duckdb_path).expanduser().resolve())
         with cls._lock:
             if normalized_path not in cls._instances:
@@ -48,7 +48,7 @@ class DuckDBConnectionManager:
             return
 
         if duckdb_path is None:
-            duckdb_path = DB_PATH
+            duckdb_path = ORIGIN_DB
         self.duckdb_path = self._instance_path
         self._write_lock = threading.Lock()
         self._connection_count = 0
@@ -296,7 +296,7 @@ def get_db_manager(duckdb_path: str = None) -> DuckDBConnectionManager:
     """获取数据库管理器单例"""
     global _db_manager
     if duckdb_path is None:
-        duckdb_path = DB_PATH
+        duckdb_path = ORIGIN_DB
     normalized_path = str(Path(duckdb_path).expanduser().resolve())
     if normalized_path not in _db_managers:
         _db_managers[normalized_path] = DuckDBConnectionManager(normalized_path)

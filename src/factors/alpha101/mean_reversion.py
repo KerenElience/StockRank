@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import polars as pl
 
-from aurumq_rl.factors.registry import FactorEntry, register_alpha101
+from src.factors.registry import FactorEntry, register_alpha101
 
 from ._ops import (
     cs_rank,
@@ -65,7 +65,10 @@ def alpha004(panel: pl.DataFrame) -> pl.Series:
     Direction: ``reverse``
     Category: ``mean_reversion``
     """
-    staged = panel.with_columns(cs_rank(pl.col("low")).alias("__a004_lr"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        cs_rank(pl.col("low")).alias("__a004_lr"),
+    )
     return staged.select((-1.0 * ts_rank_int(pl.col("__a004_lr"), 9)).alias("alpha004")).to_series()
 
 
@@ -98,7 +101,8 @@ def alpha032(panel: pl.DataFrame) -> pl.Series:
     vwap = pl.col("vwap")
     short_ma_dev = (ts_sum(close, 7) / 7.0) - close
     corr = ts_corr_safe(vwap, delay(close, 5), 230)
-    staged = panel.with_columns(
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
         short_ma_dev.alias("__a032_ma"),
         corr.alias("__a032_corr"),
     )
@@ -157,7 +161,11 @@ def alpha037(panel: pl.DataFrame) -> pl.Series:
     """
     oc = pl.col("open") - pl.col("close")
     corr = ts_corr_safe(delay(oc, 1), pl.col("close"), 200)
-    staged = panel.with_columns(corr.alias("__a037_corr"), oc.alias("__a037_oc"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        corr.alias("__a037_corr"),
+        oc.alias("__a037_oc"),
+    )
     return staged.select(
         (cs_rank(pl.col("__a037_corr")) + cs_rank(pl.col("__a037_oc"))).alias("alpha037")
     ).to_series()
@@ -278,11 +286,23 @@ def alpha057(panel: pl.DataFrame) -> pl.Series:
     close = pl.col("close")
     vwap = pl.col("vwap")
     arg = ts_argmax_last(close, 30)
-    staged = panel.with_columns(arg.alias("__a057_arg"))
-    staged = staged.with_columns(cs_rank(pl.col("__a057_arg")).alias("__a057_rk"))
-    staged = staged.with_columns(ts_decay_linear(pl.col("__a057_rk"), 2).alias("__a057_dl"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        (close - vwap).alias("__a057_premium"),
+        arg.alias("__a057_arg"),
+    )
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("__a057_premium"),
+        cs_rank(pl.col("__a057_arg")).alias("__a057_rk"),
+    )
+    staged = staged.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        pl.col("__a057_premium"),
+        ts_decay_linear(pl.col("__a057_rk"), 2).alias("__a057_dl"),
+    )
     return staged.select(
-        (-1.0 * (close - vwap) / pl.col("__a057_dl")).alias("alpha057")
+        (-1.0 * pl.col("__a057_premium") / pl.col("__a057_dl")).alias("alpha057")
     ).to_series()
 
 
@@ -359,7 +379,10 @@ def alpha_custom_argmin_recent(panel: pl.DataFrame) -> pl.Series:
     Category: ``mean_reversion``
     """
     arg = ts_argmin_last(pl.col("close"), 20)
-    staged = panel.with_columns(arg.alias("__a_argmin_recent"))
+    staged = panel.select(
+        pl.col("trade_date"), pl.col("stock_code"),
+        arg.alias("__a_argmin_recent"),
+    )
     return staged.select(
         cs_rank(pl.col("__a_argmin_recent")).alias("alpha_custom_argmin_recent")
     ).to_series()
