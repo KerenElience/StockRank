@@ -5,4 +5,4 @@ runs/*
 devlog.md
 */deprecated
 tools/*
-*/__pycache__
+*__pycache__
