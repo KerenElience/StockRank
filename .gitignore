@@ -6,3 +6,6 @@ devlog.md
 */deprecated
 tools/*
 *__pycache__
+pandownload.py
+*.json
+todolist.md
