@@ -1,11 +1,11 @@
 # 基于日线频率的排序选股模型
-基于tdx付费源日频数据使用树模型对沪深主板(非科创、非创新)排序选股的研究、探索、与实践部署。项目仅使用`aurumq-rl`项目中的alpha101以及gtja191因子计算，其余部分均为自建。项目部分思路参考[Liao Tonglang](https://quant67.com/)博客`量化交易`文章内容。
+基于tdx付费源日频数据使用Lightgbm模型对沪深主板(非科创、非创新)选股的研究、探索、与实践部署。项目使用worldquant alpha101、gtja191、估值、股本、换手率、股息等因子作为特征输入，标签使用rank-z的日截面排序后的逆高斯变换，设定模型为回归任务。项目部分思路参考[Liao Tonglang](https://quant67.com/)博客`量化交易`文章内容。
 
 # Feature 特点
 1. 数据：严格的前视审查，对于前视特征零容忍；
 2. 数据：对于NaN值的边界处理完善；
 3. 数据：使用DuckDB列式存储日线原始数据（单线写入，多线读取），节省内存，加快读取；
-4. 数据：因子行业市值中性化+rank，确保模型不受风格切换影响（使用$t_{close}-n\~t_{close}$日数据执行训练）；
+4. 数据：因子行业市值中性化+rank，确保模型不受风格切换影响（使用$t_{close-n}\~t_{close}$日数据执行训练）；
 5. 数据：标签行业市值中性化+rank+逆高斯变换(对停牌\涨跌停\st特殊处理)，与特征构造对称，确保模型不在缝隙中学习，标签使用\D = [3, 5, 10, 15,  20\]日构建满足大多数预测需求（原始收益计算使用$log(t_{open}+1+D) - log(t_{open}+1)$）; 
 6. 数据：采用Polar与PyArrow对数据进行流式处理，高精度计算，低精度存储。因子数据计算精度控制在float64，落盘控制在float32存储友好；
 7. 探索：支持Optuna对lgb\xgb\cat模型调参，采用Purged/embargo策略进行Fold；
@@ -104,7 +104,7 @@ python rolling_train.py \
 待实现
 
 
-## 数据库日更新
+## 7. 数据库日更新
 ### 获取付费源数据（需要个人自己匹配）
 ```shell
 ## pandownload.py自用脚本，不进行开源
@@ -129,3 +129,23 @@ python pandownload.py
 rankz面板存储采用float32
 ### 8. 更新target(可选)
 ```python scripts/sl/target_y_neutralized.py```
+
+# 模型指标
+## 回测收益
+<div style="display: flex; overflow-x: auto; gap: 12px; padding: 10px 0; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch;">
+  <img src="figure/01_returns.png" alt="Return" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+  <img src="figure/08_decile_returns.png" alt="行业配置变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+  <img src="figure/16_monthly.png" alt="IC变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+</div>
+
+## Metric
+<div style="display: flex; overflow-x: auto; gap: 12px; padding: 10px 0; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch;">
+  <img src="figure/03_ic.png" alt="Return" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+  <img src="figure/11_ic_regime.png" alt="行业配置变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+  <img src="figure/06_ic_decay.png" alt="IC变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+</div>
+
+## 预测分数自相关性
+<div>
+  <img src="figure/12_score_autocorr.png" alt="自相关性" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px;">
+</div>
