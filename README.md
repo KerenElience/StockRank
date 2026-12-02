@@ -133,19 +133,19 @@ rankz面板存储采用float32
 # 模型指标
 ## 回测收益
 <div style="display: flex; overflow-x: auto; gap: 12px; padding: 10px 0; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch;">
-  <img src="figure/01_returns.png" alt="Return" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
-  <img src="figure/08_decile_returns.png" alt="行业配置变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
-  <img src="figure/16_monthly.png" alt="IC变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/01_returns.png" alt="Return" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/08_decile_returns.png" alt="行业配置变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/16_monthly.png" alt="IC变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
 </div>
 
 ## Metric
 <div style="display: flex; overflow-x: auto; gap: 12px; padding: 10px 0; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch;">
-  <img src="figure/03_ic.png" alt="Return" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
-  <img src="figure/11_ic_regime.png" alt="行业配置变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
-  <img src="figure/06_ic_decay.png" alt="IC变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/03_ic.png" alt="Return" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/11_ic_regime.png" alt="行业配置变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
+  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/06_ic_decay.png" alt="IC变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
 </div>
 
 ## 预测分数自相关性
 <div>
-  <img src="figure/12_score_autocorr.png" alt="自相关性" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px;">
+  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/12_score_autocorr.png" alt="自相关性" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px;">
 </div>
