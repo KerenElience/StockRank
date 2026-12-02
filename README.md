@@ -1,4 +1,4 @@
-# 基于日线频率的排序选股模型
+# 基于日线频率的回归（排序）选股模型
 基于tdx付费源日频数据使用Lightgbm模型对沪深主板(非科创、非创新)选股的研究、探索、与实践部署。项目使用worldquant alpha101、gtja191、估值、股本、换手率、股息等因子作为特征输入，标签使用rank-z的日截面排序后的逆高斯变换，设定模型为回归任务。项目部分思路参考[Liao Tonglang](https://quant67.com/)博客`量化交易`文章内容。
 
 # Feature 特点
@@ -6,12 +6,12 @@
 2. 数据：对于NaN值的边界处理完善；
 3. 数据：使用DuckDB列式存储日线原始数据（单线写入，多线读取），节省内存，加快读取；
 4. 数据：因子行业市值中性化+rank，确保模型不受风格切换影响（使用$t_{close-n}\~t_{close}$日数据执行训练）；
-5. 数据：标签行业市值中性化+rank+逆高斯变换(对停牌\涨跌停\st特殊处理)，与特征构造对称，确保模型不在缝隙中学习，标签使用\D = [3, 5, 10, 15,  20\]日构建满足大多数预测需求（原始收益计算使用$log(t_{open}+1+D) - log(t_{open}+1)$）; 
+5. 数据：标签行业市值中性化+rank+逆高斯变换(对停牌\涨跌停\st特殊处理)，与特征构造对称，确保模型不在缝隙中学习，标签使用\D = [3, 5, 10, 15,  20\]日构建满足大多数预测需求（原始收益计算使用$log(t_{open}+1+D) - log(t_{open}+1)$）; 模型优化标签的mse等同于优化排序结果，损失也好计算，便后续的RL侧进行同类比较；
 6. 数据：采用Polar与PyArrow对数据进行流式处理，高精度计算，低精度存储。因子数据计算精度控制在float64，落盘控制在float32存储友好；
 7. 探索：支持Optuna对lgb\xgb\cat模型调参，采用Purged/embargo策略进行Fold；
 8. 探索：支持lgb\xgb\cat模型独立验证，自带IC评估器；
 9.  训练：支持滚动训练(walk forward)，分为expanding、sliding模式。
-10. 训练：支持分年度、季度时间线滚动训练；
+10. 训练：支持分周、月、季、半年、年度时间线滚动训练；
 11. 验证：自带缓冲调仓+市值约束+行业上限+趋势降仓的逐日回测；
 12. 验证：支持自定义回测class;
 13. 验证：自带Barra归因（部分因子为近似计算，涉及日内数据存储过大暂无无日内波动相关因子）；
@@ -70,7 +70,6 @@ python rankz_feature.py --feature-panel-in <raw panel path> --feature-panel-out 
   "pass_prefix": ["mkt_"]
 }
 - 冗余因子由全因子面板建立后的rankz生成截面面板执行`collinearity.py`脚本计算相关性高的因子，而后进行模型训练消融实验结果而来。
-
 ```
 ## 4. 构建标签面板
 ```bash
@@ -131,21 +130,27 @@ rankz面板存储采用float32
 ```python scripts/sl/target_y_neutralized.py```
 
 # 模型指标
-## 回测收益
-<div style="display: flex; overflow-x: auto; gap: 12px; padding: 10px 0; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch;">
-  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/01_returns.png" alt="Return" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
-  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/08_decile_returns.png" alt="行业配置变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
-  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/16_monthly.png" alt="IC变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
-</div>
+基于缓冲调仓策略规则下的top50支股票回测2020-2026年
+## 回测指标
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/01_returns.png" alt="总收益趋势"  width="600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/07_rotation.png" alt="每期收益"  width="600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/02_industry.png" alt="行业配置变化" width="600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/05_position.png" alt="仓位变化" width="600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/19_liquidity.png" alt="持仓分位流动性" width="600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/16_monthly.png" alt="月度收益" width="600"></p>
 
-## Metric
-<div style="display: flex; overflow-x: auto; gap: 12px; padding: 10px 0; scroll-snap-type: x mandatory; -webkit-overflow-scrolling: touch;">
-  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/03_ic.png" alt="Return" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
-  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/11_ic_regime.png" alt="行业配置变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
-  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/06_ic_decay.png" alt="IC变化" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px; scroll-snap-align: center;">
-</div>
 
-## 预测分数自相关性
-<div>
-  <img src="https://github.com/KerenElience/StockRank/blob/main/figure/12_score_autocorr.png" alt="自相关性" style="flex-shrink: 0; height: 420px; width: auto; display: block; border-radius: 8px;">
-</div>
+## 评估指标
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/03_ic.png" alt="20日滚动IC/IR/ICIR" width = "600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/08_decile_returns.png" alt="十分位组收益及单调性" width = "600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/15_rolling.png" alt="滚动Sharpe" width = "600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/20_period_ic.png" alt="按训练周期滚动IC" width = "600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/11_ic_regime.png" alt="行业配置变化" width = "600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/06_ic_decay.png" alt="IC变化" width = "600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/12_score_autocorr.png" alt="自相关性" width = "600"></p>
+虽然显示ic在20日最大，但是实测使用20日的gaussian_rank做标签训练结果进行回测反而偏低，原因是20日受到更多的市场下跌影响，模型获得的alpha收益远不能抵消beta带来的影响。
+
+## Barra归因
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/13_style_exposure.png" alt="风格暴露" width = "600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/14_attribution.png" alt="收益构成" width = "600"></p>
+<p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/04_factor_drift.png" alt="top20因子漂移" width = "600"></p>
