@@ -2,10 +2,13 @@
 *.env
 data/*
 runs/*
-devlog.md
 */deprecated
 tools/*
-*__pycache__
+__pycache__
 pandownload.py
-*.json
+train_columns.json
 todolist.md
+devlog.md
+report.md
+routine_update.py
+*.log
