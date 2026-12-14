@@ -3,7 +3,7 @@
 
 用法：
   e:/code/venv/Scripts/python.exe scripts/data/localbuild_database.py \
-      --db-path data/stock_daily.duckdb --csv-path data/dayk_work/2026
+      --db-path data/ohlcv_origin.duckdb --csv-path data/dayk_work/2026
 """
 
 from __future__ import annotations
@@ -17,13 +17,10 @@ from pathlib import Path
 import duckdb
 import polars as pl
 
-ROOT = Path(__file__).resolve().parent.parent.parent
-
 COLUMN_MAP = {
     '日期': 'date',
     '代码': 'stock_code',
     '名称': 'name',
-    '行业': 'industry_name',
     '开盘价': 'open',
     '最高价': 'high',
     '最低价': 'low',
@@ -44,9 +41,8 @@ COLUMN_MAP = {
 
 TABLE_COLUMNS = [
     'stock_code', 'date', 'open', 'high', 'low', 'close', 'prev_close', 'pct_chg',
-    'volume', 'amount', 'adj_factor', 'name', 'leaf_industry', 'industry_lvl2',
-    'industry_lvl1', 'pe_ttm', 'pb', 'ps_ttm', 'dv_ttm', 'total_share',
-    'float_share', 'free_float_share', 'created_at', 'updated_at',
+    'volume', 'amount', 'adj_factor', 'name', 'pe_ttm', 'pb', 'ps_ttm', 'dv_ttm',
+    'total_share', 'float_share', 'free_float_share', 'created_at', 'updated_at',
 ]
 
 DDL = """
@@ -63,9 +59,6 @@ CREATE TABLE IF NOT EXISTS stock_daily (
     amount          DOUBLE,      -- 千元
     adj_factor      DOUBLE,      -- 后复权因子
     name            VARCHAR,
-    leaf_industry        VARCHAR,     -- T010101
-    industry_lvl2   VARCHAR,     -- T0101
-    industry_lvl1   VARCHAR,     -- T01
     pe_ttm          DOUBLE,
     pb              DOUBLE,
     ps_ttm          DOUBLE,
@@ -82,10 +75,9 @@ CREATE TABLE IF NOT EXISTS stock_daily (
 logger = logging.getLogger("localbuild")
 
 class LocalBuilder:
-    def __init__(self, db_path: str | Path, csv_path: str | Path, map_path: str | Path = None):
+    def __init__(self, db_path: str | Path, csv_path: str | Path):
         self.db_path = Path(db_path)
         self.csv_path = Path(csv_path)
-        self.map_path = Path(map_path) if map_path else ROOT / "data/tdx_industry_map.parquet"
         self.con = None
 
     def connect(self):
@@ -112,17 +104,11 @@ class LocalBuilder:
                 "stock_daily 已存在但缺少 (stock_code, date) 主键；"
                 "请重建数据库或先迁移后再写入")
 
-    def load_map(self) -> pl.LazyFrame:
-        return pl.read_parquet(self.map_path).select(
-            ["industry_name", "tdx_code", "lvl2", "lvl1"]).lazy()
-
-    def pipeline(self, csv_file: list | str, industry_map: pl.LazyFrame) -> pl.LazyFrame:
+    def pipeline(self, csv_file: list | str) -> pl.LazyFrame:
         lf = pl.scan_csv(csv_file, include_file_paths="__source")
         lf = lf.select(list(COLUMN_MAP) + ["__source"]).rename(COLUMN_MAP)
-        lf = lf.with_columns(pl.col("date").cast(pl.Utf8).str.to_date("%Y%m%d"))
-        lf = lf.join(industry_map, on = "industry_name", how="left")
-        return (lf.rename({"tdx_code": "leaf_industry", "lvl2": "industry_lvl2", "lvl1": "industry_lvl1"})
-                  .drop("industry_name"))
+        return lf.with_columns(
+            pl.col("date").cast(pl.Utf8).str.to_date("%Y%m%d"))
 
     def save(self, df: pl.DataFrame) -> int:
         before = len(df)
@@ -152,10 +138,7 @@ class LocalBuilder:
         self.ensure_primary_key()
         logger.info("待处理 %d 个文件 -> %s", len(files), self.db_path)
 
-        df = self.pipeline(files, self.load_map()).collect()
-        unmatched = int(df["leaf_industry"].is_null().sum())
-        if unmatched:
-            logger.warning("行业映射未命中 %d 行（industry 为空）", unmatched)
+        df = self.pipeline(files).collect()
         total = self.save(df)
         logger.info("完成: %d 个文件 -> %d 行入库 | %s ~ %s",
                     len(files), total, df["date"].min(), df["date"].max())
@@ -168,11 +151,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="从付费源 CSV 目录构建/追加 DuckDB 行情库")
     ap.add_argument("--db-path", type=Path, required=True, help="目标 DuckDB 路径")
     ap.add_argument("--csv-path", type=Path, required=True, help="CSV 所在目录")
-    ap.add_argument("--map-path", type=Path, default=ROOT / "data/tdx_industry_map.parquet",
-                    help="行业映射表（默认 data/tdx_industry_map.parquet）")
     args = ap.parse_args(argv)
 
-    return LocalBuilder(args.db_path, args.csv_path, args.map_path).run()
+    return LocalBuilder(args.db_path, args.csv_path).run()
 
 
 if __name__ == "__main__":

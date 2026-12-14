@@ -1,0 +1,795 @@
+"""日频组合回测：行情装载、调仓规则、成交模拟与绩效汇总。
+
+* ``Market`` / ``ReturnLoader`` / ``build_market``：行情与 (T, N) 矩阵；
+* ``RebalanceScheme`` / ``BufferScheme``：缓冲调仓规则；
+* ``Backtester``：成交、费用、趋势/回撤/波动仓位叠加；
+* ``performance_stats`` / ``yearly_stats``：绩效统计。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import logging
+import pickle
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from operator import itemgetter
+from pathlib import Path
+
+import duckdb
+import numpy as np
+import polars as pl
+
+from scripts.common.paths import ORIGIN_DB, STATUS_DB, SW_INDUSTRY
+from scripts.common.schema import KEY_COL
+from scripts.common.universe import MAINBOARD_PREFIX, mainboard_sql
+
+logger = logging.getLogger(__name__)
+
+
+PRICE_LIMIT = ORIGIN_DB.parent / "price_limit.parquet"
+SCORE_FFILL_LIMIT = 5  # 预测缺失超过该交易日数后不再沿用旧分数
+DELIST_PATTERN = "退"  # 退市整理期股票名前缀/后缀通常含“退”
+DELIST_NO_QUOTE_DAYS = 60  # 连续无报价超过该交易日数，按最后报价强制清算
+
+
+@dataclass
+class Market:
+    dates: list[dt.date]
+    codes: list[str]
+    score: np.ndarray
+    pct: np.ndarray
+    ret: np.ndarray
+    excess: np.ndarray
+    buyable: np.ndarray
+    sellable: np.ndarray
+    delist: np.ndarray | None = None
+    size: np.ndarray | None = None
+    bench: np.ndarray | None = None
+
+
+class ReturnLoader:
+    """重建复权开盘价网格，返回收益、可交易标记与自由流通市值 z-score。
+
+    ``size = z(log(close × free_float_share))``；``cap = close × total_share``
+    保留给 Barra。``stock_panel()`` 一次读库，供回测与风险模型共用。
+    """
+
+    def __init__(self, start: dt.date, end: dt.date,
+                 status_db: Path = STATUS_DB, price_db: Path = ORIGIN_DB,
+                 panel_start: dt.date | None = None):
+        self.start = start
+        self.end = end
+        self.status_db = status_db
+        self.price_db = price_db
+        self.panel_start = panel_start or start
+        self.stock_panel_cache: pl.DataFrame | None = None
+
+    def stock_panel(self) -> pl.DataFrame:
+        """读取一次原始行情面板，供收益回测与风险模型共同复用。"""
+        if self.stock_panel_cache is None:
+            sw_path = SW_INDUSTRY.as_posix().replace("'", "''")
+            con = duckdb.connect(str(self.price_db), read_only=True)
+            self.stock_panel_cache = con.execute(
+                "SELECT s.stock_code, CAST(s.date AS DATE) AS trade_date,"
+                " s.open * s.adj_factor AS open, s.close * s.adj_factor AS close,"
+                " s.close * s.total_share AS cap,"
+                " s.close * NULLIF(s.free_float_share, 0) AS free_float_mv,"
+                " s.volume / 10 AS volume,"
+                " s.total_share, s.free_float_share, s.pe_ttm, s.pb, s.ps_ttm, s.dv_ttm,"
+                " sw.sw_lvl1_code AS industry, s.name"
+                " FROM stock_daily s"
+                f" LEFT JOIN read_parquet('{sw_path}') sw"
+                " ON sw.stock_code = s.stock_code AND sw.date = s.date"
+                " WHERE s.date BETWEEN ? AND ? AND "
+                + mainboard_sql("s.stock_code") + " ORDER BY s.stock_code, s.date",
+                [self.panel_start, self.end]).pl()
+            con.close()
+        return self.stock_panel_cache
+
+    def daily_returns(self) -> pl.DataFrame:
+        """按交易日网格重建复权开盘价，停牌/退市日 ffill 且收益记 0。"""
+        frame = (self.stock_panel()
+                 .filter(pl.col("trade_date").is_between(self.start, self.end))
+                 .select(["stock_code", "trade_date", "open", "name"])
+                 .rename({"open": "price"}))
+        frame = frame.filter(pl.col("price").is_not_null() & (pl.col("price") > 0))
+        if frame.is_empty():
+            return frame.select(KEY_COL + ["ret", "excess", "has_quote"])
+
+        dates = frame["trade_date"].unique().sort()
+        first = frame.group_by("stock_code").agg(
+            pl.col("trade_date").min().alias("first_date"))
+        grid = (pl.DataFrame({"stock_code": frame["stock_code"].unique().sort()})
+                .join(pl.DataFrame({"trade_date": dates}), how="cross")
+                .join(first, on="stock_code", how="left")
+                .filter(pl.col("trade_date") >= pl.col("first_date"))
+                .drop("first_date"))
+        quotes = frame.with_columns(pl.lit(True).alias("has_quote"))
+        grid = (grid.join(quotes, on=KEY_COL, how="left")
+                .sort(KEY_COL)
+                .with_columns(pl.col("has_quote").fill_null(False),
+                              pl.col("price").forward_fill().over("stock_code"),
+                              pl.col("name").forward_fill().over("stock_code"))
+                .with_columns(
+                    (pl.col("price").shift(-1).over("stock_code")
+                     / pl.col("price") - 1.0).alias("ret"),
+                    # 名称含“退”是开盘可知信号；连续无报价则按最后报价清算
+                    (pl.col("name").str.contains(DELIST_PATTERN).fill_null(False)
+                     | (pl.col("has_quote").cast(pl.Int8)
+                        .rolling_sum(window_size=DELIST_NO_QUOTE_DAYS,
+                                     min_samples=DELIST_NO_QUOTE_DAYS)
+                        .over("stock_code") == 0).fill_null(False)
+                     ).alias("delist")))
+        benchmark = (grid.filter(pl.col("has_quote")
+                                 & pl.col("ret").is_not_null())
+                     .group_by("trade_date")
+                     .agg(pl.col("ret").mean().alias("benchmark")))
+        grid = grid.join(benchmark, on="trade_date", how="left").with_columns(
+            (pl.col("ret") - pl.col("benchmark")).alias("excess"))
+        return grid.select(KEY_COL + ["ret", "excess", "has_quote", "delist"])
+
+    def frame(self) -> pl.DataFrame:
+        con = duckdb.connect(str(self.status_db), read_only=True)
+        suspend = con.execute(
+            "SELECT stock_code, CAST(date AS DATE) AS trade_date, isST, suspend"
+            " FROM st_daily WHERE date BETWEEN ? AND ? AND " + mainboard_sql(),
+            [self.start, self.end]).pl()
+        con.close()
+
+        limit = (pl.scan_parquet(PRICE_LIMIT)
+                 .filter(pl.col("trade_date").is_between(self.start, self.end),
+                         pl.col("stock_code").str.slice(0, 3).is_in(MAINBOARD_PREFIX))
+                 .collect())
+
+        frame = (self.daily_returns()
+                 .join(suspend, on=KEY_COL, how="left")
+                 .join(limit, on=KEY_COL, how="left"))
+
+        mv = (self.stock_panel()
+              .filter(pl.col("trade_date").is_between(self.start, self.end))
+              .select(KEY_COL + ["free_float_mv"]))
+        log_mv = pl.col("free_float_mv").log()
+        frame = frame.join(mv, on=KEY_COL, how="left").with_columns(
+            ((log_mv - log_mv.mean().over("trade_date"))
+             / log_mv.std().over("trade_date")).cast(pl.Float32).alias("size"))
+
+        if "delist" not in frame.columns:
+            frame = frame.with_columns(pl.lit(False).alias("delist"))
+        quoted_rows = frame.filter(pl.col("has_quote"))
+        missing_status = quoted_rows.filter(pl.col("suspend").is_null()).height
+        missing_limit = quoted_rows.filter(pl.col("open_limit_up").is_null()).height
+        if missing_status or missing_limit:
+            logger.warning("状态覆盖缺失：suspend %d 行，涨跌停 %d 行（按可交易放行）",
+                           missing_status, missing_limit)
+        quoted = pl.col("has_quote")
+        liquid = quoted & (pl.col("suspend").fill_null(0) != 1)
+        delist = pl.col("delist").fill_null(False)
+        return frame.select(
+            KEY_COL + ["ret", "excess", "has_quote", "size", "delist",
+                       (liquid & (pl.col("isST").fill_null(0) != 1)
+                        & (pl.col("open_limit_up").fill_null(0) == 0)
+                        & ~delist).alias("buyable"),
+                       # 卖出同样只使用开盘已知信息；退市整理期按最后报价强制清算
+                       ((liquid & (pl.col("open_limit_down").fill_null(0) == 0))
+                        | delist).alias("sellable")])
+
+
+def grid_locate(frame: pl.DataFrame, date_pos: dict,
+                code_pos: dict) -> tuple[np.ndarray, np.ndarray]:
+    """把长表的 (trade_date, stock_code) 映射为日期/代码下标。"""
+    rows = np.fromiter((date_pos[d] for d in frame["trade_date"].to_list()),
+                       dtype=np.int32, count=frame.height)
+    cols = np.fromiter((code_pos[c] for c in frame["stock_code"].to_list()),
+                       dtype=np.int32, count=frame.height)
+    return rows, cols
+
+
+def grid_numeric(frame: pl.DataFrame, column: str, shape: tuple[int, int],
+                 date_pos: dict, code_pos: dict) -> np.ndarray:
+    """把长表数值列铺成 (T, N) 矩阵，缺失为 NaN。"""
+    rows, cols = grid_locate(frame, date_pos, code_pos)
+    grid = np.full(shape, np.nan, dtype=np.float32)
+    grid[rows, cols] = frame[column].to_numpy()
+    return grid
+
+
+def grid_boolean(frame: pl.DataFrame, column: str, shape: tuple[int, int],
+                 date_pos: dict, code_pos: dict) -> np.ndarray:
+    """把长表布尔列铺成 (T, N) 矩阵，缺失为 False。"""
+    rows, cols = grid_locate(frame, date_pos, code_pos)
+    grid = np.zeros(shape, dtype=bool)
+    grid[rows, cols] = frame[column].to_numpy()
+    return grid
+
+
+def build_market(pred: pl.DataFrame, rets: pl.DataFrame) -> Market:
+    dates = sorted(set(rets["trade_date"].to_list()))
+    codes = sorted(set(rets["stock_code"].to_list()))
+    date_pos = {d: i for i, d in enumerate(dates)}
+    code_pos = {c: i for i, c in enumerate(codes)}
+    shape = (len(dates), len(codes))
+
+    ret = grid_numeric(rets, "ret", shape, date_pos, code_pos)
+    excess = grid_numeric(rets, "excess", shape, date_pos, code_pos)
+    buyable = grid_boolean(rets, "buyable", shape, date_pos, code_pos)
+    sellable = grid_boolean(rets, "sellable", shape, date_pos, code_pos)
+    delist = (grid_boolean(rets, "delist", shape, date_pos, code_pos)
+              if "delist" in rets.columns
+              else np.zeros(shape, dtype=bool))
+    size = (grid_numeric(rets, "size", shape, date_pos, code_pos)
+            if "size" in rets.columns else None)
+
+    pred = (pred.filter(pl.col("trade_date").is_between(dates[0], dates[-1]))
+            # 只保留回测行情网格中存在的 (日期, 代码)，避免下标越界
+            .join(rets.select(KEY_COL).unique(), on=KEY_COL, how="semi")
+            .unique(subset=KEY_COL, keep="last")
+            .with_columns(
+                (pl.col("score").rank() / pl.len()).over("trade_date").alias("pct"))
+            .sort(["stock_code", "trade_date"])
+            .with_columns(
+                pl.col("score").forward_fill(limit=SCORE_FFILL_LIMIT).over("stock_code"),
+                pl.col("pct").forward_fill(limit=SCORE_FFILL_LIMIT).over("stock_code")))
+    score = grid_numeric(pred, "score", shape, date_pos, code_pos)
+    pct = grid_numeric(pred, "pct", shape, date_pos, code_pos)
+
+    if "has_quote" in rets.columns:
+        bench_rows = (rets.filter(pl.col("has_quote"))
+                      .group_by("trade_date")
+                      .agg(pl.col("ret").mean().alias("bench")))
+    else:
+        bench_rows = (rets.group_by("trade_date")
+                      .agg(pl.col("ret").mean().alias("bench")))
+    bench_map = dict(bench_rows.iter_rows())
+    bench = np.array([bench_map.get(d, 0.0) for d in dates], dtype=np.float64)
+    bench = np.nan_to_num(bench, nan=0.0, posinf=0.0, neginf=0.0)
+
+    return Market(dates=dates, codes=codes, score=score, pct=pct, ret=ret,
+                  excess=excess, buyable=buyable, sellable=sellable,
+                  delist=delist, size=size, bench=bench)
+
+
+def performance_stats(returns: list, periods_per_year=252, rf=0.0):
+    """组合绩效：年化收益、夏普、最大回撤、Calmar、胜率、盈亏比。"""
+    r = pl.Series("returns", returns).drop_nans().drop_nulls()
+    if len(r) == 0:
+        return {}
+    r_mean = r.mean()
+    r_std = r.std(ddof=1) if len(r) > 1 else float("nan")
+
+    nav = pl.concat([pl.Series("nav", [1.0], dtype=pl.Float64),
+                     (1 + r).cast(pl.Float64).cum_prod()])
+    total_return = nav.last() - 1
+    if total_return <= -1:
+        ann_return = -1.0
+    else:
+        ann_return = (1 + total_return) ** (periods_per_year / len(r)) - 1
+
+    ann_vol = r_std * np.sqrt(periods_per_year) if not np.isnan(r_std) else np.nan
+
+    if r_std > 0 and (not np.isnan(r_std)):
+        sharpe = (r_mean - rf / periods_per_year) / r_std * np.sqrt(periods_per_year)
+    else:
+        sharpe = np.nan
+
+    dd = nav / nav.cum_max() - 1
+    max_dd = dd.min()
+
+    if max_dd is not None and max_dd < -1e-12:
+        calmar = ann_return / abs(max_dd)
+    else:
+        calmar = np.nan
+
+    win_rate = (r > 0).mean()
+    negtive = r.filter(r < 0)
+    postive = r.filter(r > 0)
+    if len(negtive) > 0 and len(postive) > 0 and negtive.mean() != 0:
+        profit_loss_ratio = postive.mean() / abs(negtive.mean())
+    else:
+        profit_loss_ratio = np.nan
+
+    return {
+        "annual return": ann_return,
+        "annual std (vibration)": ann_vol,
+        "sharpe": sharpe,
+        "Maximum drawdown": max_dd,
+        "Calmar": calmar,
+        "win rate": win_rate,
+        "profit/loss": profit_loss_ratio,
+    }
+
+
+def information_ratio(excess_returns, periods_per_year=252):
+    """年化信息比率 IR = mean(excess) / std(excess) * sqrt(periods_per_year)。"""
+    r = pl.Series("excess_returns", excess_returns).drop_nans()
+    if len(r) == 0 or r.std(ddof=1) == 0:
+        return np.nan
+    return r.mean() / r.std(ddof=1) * np.sqrt(periods_per_year)
+
+
+def yearly_stats(frame: pl.DataFrame, periods_per_year: int = 252) -> list[dict]:
+    """按自然年拆解净收益、基准与年化超额。"""
+    rows = []
+    for year, sub in frame.group_by(pl.col("trade_date").dt.year().alias("year"),
+                                    maintain_order=True):
+        net = sub["net"].to_numpy()
+        excess = sub["net_excess"].to_numpy()
+        net_stats = performance_stats(net.tolist(), periods_per_year=periods_per_year)
+        bench_stats = performance_stats((net - excess).tolist(),
+                                        periods_per_year=periods_per_year)
+        rows.append({
+            "year": int(year[0]),
+            "periods": len(net),
+            "gross_ann": performance_stats(sub["gross"].to_list(),
+                                           periods_per_year=periods_per_year)["annual return"],
+            "net_ann": net_stats["annual return"],
+            "bench_ann": bench_stats["annual return"],
+            "excess_ann": net_stats["annual return"] - bench_stats["annual return"],
+        })
+    return sorted(rows, key=itemgetter("year"))
+
+
+BUFFER_HIGH = 0.90
+BUFFER_LOW = 0.65
+SIZE_LO = -0.60
+SIZE_HI = 0.60
+
+
+class RebalanceScheme(ABC):
+    """调仓规则基类：在每日收盘后更新 ``weights``，用 ``apply`` 记录换手。"""
+
+    def __init__(self, market: Market):
+        self.market = market
+        self.n_codes = len(market.codes)
+        self.weights = np.zeros(self.n_codes, dtype=np.float64)
+        self.actual_weights = np.zeros(self.n_codes, dtype=np.float64)
+        self.turnover = 0.0
+        self.trade = True
+        self.history: list[tuple[dt.date, np.ndarray]] = []
+
+    def reset(self) -> None:
+        """清空跨日状态，使同一规则可重复用于多次回测。"""
+        self.weights = np.zeros(self.n_codes, dtype=np.float64)
+        self.actual_weights = np.zeros(self.n_codes, dtype=np.float64)
+        self.turnover = 0.0
+        self.trade = True
+        self.history = []
+
+    def apply(self, new_weights: np.ndarray) -> None:
+        # 目标换手相对漂移后的实际权重，而不是上一日目标
+        self.turnover += 0.5 * float(np.abs(new_weights - self.actual_weights).sum())
+        self.weights = new_weights
+
+    def reconcile(self, weights: np.ndarray) -> None:
+        """记录实际成交权重，不覆盖目标权重。"""
+        self.actual_weights = np.asarray(weights, dtype=np.float64).copy()
+
+    def record(self, date: dt.date, weights: np.ndarray | None = None) -> None:
+        """记录某日的组合权重，默认取当前 ``self.weights``。"""
+        value = self.weights if weights is None else weights
+        self.history.append((date, np.asarray(value, dtype=np.float64).copy()))
+
+    def save_weights(self, path: Path) -> None:
+        """把已记录的逐日组合权重保存为 pickle 长表。"""
+        rows = []
+        for date, weights in self.history:
+            for i in np.flatnonzero(weights > 0):
+                rows.append((date, self.market.codes[i], float(weights[i])))
+        frame = pl.DataFrame(rows, schema=["trade_date", "stock_code", "weight"],
+                             orient="row")
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("wb") as file:
+            pickle.dump(frame, file)
+
+    @abstractmethod
+    def step(self, signal_idx: int) -> None:
+        """决定 signal_idx 日收盘后的目标权重，必须写入 ``self.weights``。"""
+
+
+class BufferScheme(RebalanceScheme):
+    """缓冲调仓：``pct ≥ high`` 新买入，``pct < low`` 卖出，中间持有。
+
+    ``size_lo/size_hi`` 只约束新买入；``persist`` 要求过去若干日持续达标。
+    卖出受阻时实际持仓可暂时超过 ``top_k``。
+    """
+
+    def __init__(self, market: Market, top_k: int,
+                 high: float = BUFFER_HIGH, low: float = BUFFER_LOW,
+                 size_lo: float = SIZE_LO, size_hi: float = SIZE_HI,
+                 persist: int = 0):
+        super().__init__(market)
+        self.top_k = top_k
+        self.high = high
+        self.low = low
+        self.persist = persist
+        self.size_lo = size_lo
+        self.size_hi = size_hi
+        self.use_size = market.size is not None and bool(np.isfinite(market.size).any())
+        self.held: set[int] = set()
+
+    def reset(self) -> None:
+        super().reset()
+        self.held = set()
+
+    def reconcile(self, weights: np.ndarray) -> None:
+        super().reconcile(weights)
+        self.held = set(np.flatnonzero(weights > 0).tolist())
+
+    def in_band(self, signal_idx: int) -> np.ndarray:
+        if not self.use_size:
+            return np.ones(self.n_codes, dtype=bool)
+        size = self.market.size[signal_idx]
+        return (size >= self.size_lo) & (size <= self.size_hi)
+
+    def pick(self, signal_idx: int, limit: int,
+             condition: np.ndarray | None = None) -> list[int]:
+        """按分数降序选前 ``limit`` 只：可买、分数有效、在市值区间内；
+        ``condition`` 为额外的布尔筛选条件。"""
+        scores = self.market.score[signal_idx]
+        mask = (self.market.buyable[signal_idx] & np.isfinite(scores)
+                & self.in_band(signal_idx))
+        if condition is not None:
+            mask = mask & condition
+        candidates = np.flatnonzero(mask)
+        order = np.argsort(-scores[candidates], kind="stable")[:limit]
+        return candidates[order].tolist()
+
+    def make_weights(self, indices) -> np.ndarray:
+        weights = np.zeros(self.n_codes, dtype=np.float64)
+        indices = list(indices)
+        if indices:
+            weights[indices] = 1.0 / len(indices)
+        return weights
+
+    def step(self, signal_idx: int) -> None:
+        self.trade = True
+        pct = self.market.pct[signal_idx]
+        delist = (self.market.delist[signal_idx]
+                  if self.market.delist is not None else np.zeros(self.n_codes, dtype=bool))
+
+        keep = {i for i in self.held
+                if not delist[i] and np.isfinite(pct[i]) and pct[i] >= self.low}
+
+        slots = self.top_k - len(keep)
+        if slots > 0:
+            condition = ~delist & np.isfinite(pct) & (pct >= self.high)
+            for lag in range(1, self.persist + 1):
+                previous = self.market.pct[max(signal_idx - lag, 0)]
+                condition = condition & np.isfinite(previous) & (previous >= self.high)
+            fresh = [i for i in self.pick(signal_idx, slots + len(keep), condition)
+                     if i not in keep]
+            for i in fresh[:slots]:
+                keep.add(i)
+
+        self.held = keep
+        self.apply(self.make_weights(sorted(keep)))
+
+
+COST_MIN = 5
+COST_COMMISION_RATE = 0.0003
+STAMP_DUTY = 0.0005
+COST_TRANS_RATE = 0.00001
+OTHRE_RATE = 0.003  # 滑点+冲击成本
+COST_RATE = 0.0015  # 旧口径单边综合费率，仅用于展示/敏感度参考
+# 印花税与过户费的 PIT 生效日（前者仅卖出，后者买卖双向）
+STAMP_DUTY_HISTORY = ((dt.date(2023, 8, 28), 0.0005),
+                      (dt.date(2008, 9, 19), 0.001))
+TRANS_RATE_HISTORY = ((dt.date(2022, 4, 29), 0.00001),
+                      (dt.date(2015, 8, 1), 0.00002))
+DEFAULT_CAPITAL = 1_000_000.0  # 最低佣金 5 元换算成净值比例所需的组合初始资金
+
+
+def rate_on(day: dt.date, history: tuple[tuple[dt.date, float], ...],
+             fallback: float) -> float:
+    """按日期取已生效的费率；早于所有生效日时用 fallback。"""
+    for start, rate in history:
+        if day >= start:
+            return rate
+    return fallback
+
+class Backtester:
+    """回测引擎：成交模拟、费用与仓位叠加。
+
+    仓位叠加：趋势（``trend_window/trend_exit/trend_low``）、回撤刹车
+    （``dd_trigger/dd_brake/dd_release``）、波动目标（``vol_target``）。
+    ``risk_model`` 需实现 ``reweight(k, weights, alpha)``；``alpha_score``
+    为 (T, N) 矩阵。``stamp_duty``/``trans_rate`` 为 None 时按日期取 PIT 值。
+    """
+
+    def __init__(self, market: Market, scheme: RebalanceScheme,
+                 commission_rate: float = COST_COMMISION_RATE,
+                 min_commission: float = COST_MIN,
+                 stamp_duty: float | None = None,
+                 trans_rate: float | None = None,
+                 capital: float = DEFAULT_CAPITAL,
+                 trend_window: int = 20, trend_low: float = 0.5,
+                 trend_exit: float | None = -0.02,
+                 risk_model=None, alpha_score: np.ndarray | None = None,
+                 dd_trigger: float | None = None, dd_brake: float = 0.5,
+                 dd_release: float | None = None,
+                 vol_target: float = 0.0, vol_window: int = 60,
+                 rebuy_return: float = 0.0, trend_min_days: int = 0,
+                 weight_path: Path | None = None):
+        self.market = market
+        self.scheme = scheme
+        self.commission_rate = commission_rate
+        self.min_commission = min_commission
+        self.stamp_duty = stamp_duty
+        self.trans_rate = trans_rate
+        self.capital = capital
+        self.trend_window = trend_window
+        self.trend_low = trend_low
+        self.trend_exit = trend_exit
+        self.risk_model = risk_model
+        if alpha_score is not None:
+            alpha_score = np.asarray(alpha_score, dtype=np.float64)
+            expected = (len(market.dates), len(market.codes))
+            if alpha_score.shape != expected:
+                raise ValueError(
+                    f"alpha_score 形状应为 {expected}，实际 {alpha_score.shape}")
+        self.alpha_score = alpha_score
+        self.dd_trigger = dd_trigger
+        self.dd_brake = dd_brake
+        self.dd_release = (dd_release if dd_release is not None
+                           else (dd_trigger / 2 if dd_trigger else None))
+        self.vol_target = vol_target
+        self.vol_window = vol_window
+        self.rebuy_return = rebuy_return
+        self.trend_min_days = trend_min_days
+        self.weight_path = weight_path
+        self.raw_history: list[float] = []
+        if trend_window > 0:
+            if market.bench is not None:
+                self.bench = market.bench
+            else:
+                r = np.where(np.isfinite(market.ret), market.ret, np.nan)
+                counts = np.sum(~np.isnan(r), axis=1)
+                sums = np.nansum(r, axis=1)
+                self.bench = np.where(counts > 0, sums / np.maximum(counts, 1), 0.0)
+        else:
+            self.bench = None
+        self.trend_position = 1.0
+        self.drawdown_position = 1.0
+        self.nav_value = 1.0
+        self.nav_history: list[float] = []
+        self.peak_known = 1.0
+
+    def position(self, signal_idx: int) -> float:
+        """基准过去 trend_window 日累计收益低于 trend_exit 时降到 trend_low，
+        回到 0 以上恢复满仓，中间带维持原仓位；trend_exit 为 None 时无迟滞。"""
+        if self.bench is None:
+            return 1.0
+        lo = max(0, signal_idx - self.trend_window)
+        if signal_idx - lo < self.trend_min_days:
+            return self.trend_position
+        window = self.bench[lo:signal_idx]
+        r = float(np.prod(1.0 + window) - 1.0) if window.size else 0.0
+        if self.trend_exit is None:
+            return 1.0 if r > 0 else self.trend_low
+        if self.trend_position == 1.0 and r < self.trend_exit:
+            self.trend_position = self.trend_low
+        elif self.trend_position != 1.0 and (
+                r > 0 or (self.rebuy_return > 0 and signal_idx >= 1
+                          and self.bench[signal_idx - 1] > self.rebuy_return)):
+            self.trend_position = 1.0
+        return self.trend_position
+
+    def fill_orders(self, target: np.ndarray, prev: np.ndarray,
+              signal_idx: int) -> np.ndarray:
+        """按成交日开盘已知的可买/可卖标记模拟成交，返回实际权重。
+
+        ``signal_idx`` 为成交日；``buyable``/``sellable`` 必须只由开盘价、
+        昨收、停牌与 ST 状态决定，不能使用当日 high/low/close（一字板）等
+        收盘后才知道的信息。退市整理期股票强制清零目标并清算。
+        """
+        target = np.array(target, dtype=np.float64, copy=True)
+        if self.market.delist is not None:
+            target[self.market.delist[signal_idx]] = 0.0
+        actual = prev.copy()
+        forced = (self.market.delist[signal_idx]
+                  if self.market.delist is not None
+                  else np.zeros(len(actual), dtype=bool))
+        can_sell = self.market.sellable[signal_idx] | forced
+        for i in np.flatnonzero((target < actual) & can_sell):
+            actual[i] = target[i]
+        cash = max(0.0, 1.0 - float(actual.sum()))
+        can_buy = self.market.buyable[signal_idx]
+        buy = (target > actual) & can_buy
+        desired = np.where(buy, target - actual, 0.0)
+        need = float(desired.sum())
+        if need > cash:
+            desired *= cash / need if need > 0 else 0.0
+        return actual + desired
+
+    @staticmethod
+    def drift_weights(weights: np.ndarray, ret: np.ndarray) -> np.ndarray:
+        """按当日收益把权重标记到市值，现金权重按同一分母调整。"""
+        port = float(np.dot(weights, ret))
+        denom = 1.0 + port
+        if denom <= 1e-12:
+            return weights.copy()
+        return weights * (1.0 + ret) / denom
+
+    def run(self, start: dt.date, end: dt.date) -> pl.DataFrame:
+        dates = self.market.dates
+        valid = [k for k, d in enumerate(dates)
+                 if start <= d <= end and k + 2 < len(dates)]
+        if not valid:
+            raise ValueError("窗口内没有足够交易日")
+
+        ret = np.where(np.isfinite(self.market.ret), self.market.ret, 0.0)
+        excess = np.where(np.isfinite(self.market.excess), self.market.excess, 0.0)
+
+        self.scheme.reset()
+        self.trend_position = 1.0
+        self.drawdown_position = 1.0
+        self.nav_value = 1.0
+        self.nav_history = []
+        self.peak_known = 1.0
+        self.raw_history = []
+        records = []
+        prev = np.zeros(len(self.market.codes), dtype=np.float64)
+        for k in valid:
+            self.scheme.turnover = 0.0
+            self.scheme.step(k)
+            trade = getattr(self.scheme, "trade", True)
+            if trade:
+                target = self.scheme.weights
+                if self.risk_model is not None and target.any():
+                    alpha = (self.alpha_score[k]
+                             if self.alpha_score is not None else None)
+                    target = self.risk_model.reweight(k, target, alpha)
+            else:
+                # 非调仓日：持有漂移后的实际权重，不对旧目标补单
+                target = prev.copy()
+            raw_gross = float(np.dot(target, ret[k + 1]))
+            pos = self.position(k)
+            if self.dd_trigger is not None:
+                known_nav = (self.nav_history[-2]
+                             if len(self.nav_history) >= 2 else 1.0)
+                self.peak_known = max(self.peak_known, known_nav)
+                drawdown = known_nav / self.peak_known - 1.0
+                if self.drawdown_position == 1.0 and drawdown < -self.dd_trigger:
+                    self.drawdown_position = self.dd_brake
+                elif self.drawdown_position < 1.0 and drawdown > -self.dd_release:
+                    self.drawdown_position = 1.0
+                pos *= self.drawdown_position
+            known_raw = self.raw_history[:-1]
+            if self.vol_target > 0 and len(known_raw) >= self.vol_window:
+                realized = float(np.std(known_raw[-self.vol_window:], ddof=1))
+                pos *= min(1.0, self.vol_target / max(realized * np.sqrt(252), 1e-6))
+            target = target * pos
+            weights = self.fill_orders(target, prev, k + 1)
+            self.scheme.reconcile(weights)
+            self.scheme.record(dates[k], weights)
+            delta = weights - prev
+            buy_turn = float(np.maximum(delta, 0.0).sum())
+            sell_turn = float(np.maximum(-delta, 0.0).sum())
+            turnover = 0.5 * (buy_turn + sell_turn)
+            # 真实费用：佣金（单笔最低 5 元）+ 过户费（双向）+ 印花税（卖出），
+            # 按当日净值折算成占组合的比例
+            nav_value = self.capital * self.nav_value
+            stamp = (self.stamp_duty if self.stamp_duty is not None
+                     else rate_on(dates[k], STAMP_DUTY_HISTORY, 0.001))
+            trans = (self.trans_rate if self.trans_rate is not None
+                     else rate_on(dates[k], TRANS_RATE_HISTORY, 0.00002))
+            buy_fee = (max(buy_turn * nav_value * self.commission_rate,
+                           self.min_commission)
+                       + buy_turn * nav_value * trans)
+            sell_fee = (max(sell_turn * nav_value * self.commission_rate,
+                            self.min_commission)
+                        + sell_turn * nav_value * (stamp + trans))
+            cost = (buy_fee + sell_fee) / nav_value if nav_value > 0 else 0.0
+            gross = float(np.dot(weights, ret[k + 1]))
+            records.append({
+                "trade_date": dates[k],
+                "gross": gross,
+                # 满仓等权市场同期收益；net_excess 则是按实际仓位缩放的市场基准
+                "benchmark": (float(self.market.bench[k + 1])
+                              if self.market.bench is not None else 0.0),
+                "gross_excess": float(np.dot(weights, excess[k + 1])),
+                "cost": cost,
+                "turnover": turnover,
+                "scheme_turnover": self.scheme.turnover,
+                "position": pos,
+                "invested": float(weights.sum()),
+                "holdings": int((weights > 0).sum()),
+            })
+            # 收盘后按当日收益把权重标记到市值，作为下一交易日的实际持仓
+            prev = self.drift_weights(weights, ret[k + 1])
+            self.scheme.reconcile(prev)
+            self.raw_history.append(raw_gross)
+            self.nav_value *= (1.0 + gross - cost)
+            self.nav_history.append(self.nav_value)
+
+        if self.weight_path is not None:
+            self.scheme.save_weights(self.weight_path)
+            logger.info("写入组合权重 %s", self.weight_path)
+
+        return pl.DataFrame(records).with_columns([
+            (pl.col("gross") - pl.col("cost")).alias("net"),
+            (pl.col("gross_excess") - pl.col("cost")).alias("net_excess"),
+        ])
+
+    def summarize(self, frame: pl.DataFrame) -> dict:
+        net = frame["net"].to_numpy()
+        net_excess = frame["net_excess"].to_numpy()
+        bench = net - net_excess
+        net_stats = performance_stats(net.tolist(), periods_per_year=252)
+        bench_stats = performance_stats(bench.tolist(), periods_per_year=252)
+        return {
+            "periods": len(net),
+            "gross": performance_stats(frame["gross"].to_list(), periods_per_year=252),
+            "net": net_stats,
+            "benchmark": bench_stats,
+            "excess_overlay": performance_stats(net_excess.tolist(), periods_per_year=252),
+            "excess_annual": net_stats["annual return"] - bench_stats["annual return"],
+            "information_ratio": information_ratio(net_excess, periods_per_year=252),
+            "turnover_per_day": float(frame["turnover"].mean()),
+            "position_mean": (float(frame["position"].mean())
+                              if "position" in frame.columns else 1.0),
+            "invested_mean": (float(frame["invested"].mean())
+                              if "invested" in frame.columns else 1.0),
+            "holdings_mean": float(frame["holdings"].mean()),
+            "holdings_min": int(frame["holdings"].min()),
+            "holdings_max": int(frame["holdings"].max()),
+        }
+
+
+def run_scheme(scheme: RebalanceScheme, start: dt.date, end: dt.date,
+               commission_rate: float = COST_COMMISION_RATE,
+               trend_window: int = 0,
+               trend_low: float = 0.5, trend_exit: float | None = -0.02,
+               risk_model=None, alpha_score: np.ndarray | None = None,
+               dd_trigger: float | None = None, dd_brake: float = 0.5,
+               dd_release: float | None = None,
+               vol_target: float = 0.0, vol_window: int = 60,
+               rebuy_return: float = 0.0, trend_min_days: int = 0,
+               weight_path: Path | None = None
+               ) -> tuple[pl.DataFrame, dict]:
+    """用任意调仓规则跑回测，返回逐日明细与绩效汇总。"""
+    backtest = Backtester(scheme.market, scheme,
+                          commission_rate=commission_rate,
+                          trend_window=trend_window, trend_low=trend_low,
+                          trend_exit=trend_exit, risk_model=risk_model,
+                          alpha_score=alpha_score, dd_trigger=dd_trigger,
+                          dd_brake=dd_brake, dd_release=dd_release,
+                          vol_target=vol_target, vol_window=vol_window,
+                          rebuy_return=rebuy_return,
+                          trend_min_days=trend_min_days,
+                          weight_path=weight_path)
+    frame = backtest.run(start, end)
+    return frame, backtest.summarize(frame)
+
+
+def buffer_eval(
+    predictions: pl.DataFrame,
+    k: int = 50,
+    high: float = BUFFER_HIGH,
+    low: float = BUFFER_LOW,
+    size_lo: float = SIZE_LO,
+    size_hi: float = SIZE_HI,
+    commission_rate: float = COST_COMMISION_RATE,
+    trend_window: int = 20,
+    trend_low: float = 0.5,
+    trend_exit: float | None = -0.02,
+    rebuy_return: float = 0.0,
+    trend_min_days: int = 0,
+    weight_path: Path | None = None,
+) -> dict:
+    """缓冲调仓组合的绩效块：逐日盯市，受市值 z-score 区间约束。"""
+    pred = predictions.select(["trade_date", "stock_code", "score"])
+    start = pred["trade_date"].min()
+    end = pred["trade_date"].max()
+    rets = ReturnLoader(start, end).frame()
+    market = build_market(pred, rets)
+    scheme = BufferScheme(market, k, high, low,
+                          size_lo=size_lo, size_hi=size_hi)
+    backtest = Backtester(market, scheme,
+                          commission_rate=commission_rate,
+                          trend_window=trend_window, trend_low=trend_low,
+                          trend_exit=trend_exit,
+                          rebuy_return=rebuy_return,
+                          trend_min_days=trend_min_days,
+                          weight_path=weight_path)
+    return backtest.summarize(backtest.run(start, end))

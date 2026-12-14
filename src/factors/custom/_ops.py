@@ -29,5 +29,12 @@ def rolling_pct(col: pl.Expr, window: int, min_samples: int):
             .over(TS_PART) / valid)
 
 def chg(col: pl.Expr, d: int) -> pl.Expr:
-    return col/ col.shift(d).over(TS_PART) - 1
+    return col / col.shift(d).over(TS_PART) - 1
 
+def _clean(col: pl.Expr) -> pl.Expr:
+    """只保留正值，非正值视为缺失（估值/股息类因子的统一前置清洗）。"""
+    return pl.when(col > 0).then(col).otherwise(None)
+
+def _turnover(volume: pl.Expr, shares: pl.Expr) -> pl.Expr:
+    """换手率：成交量（千股）折算为股后除以股本（万股）。"""
+    return volume / shares / 10

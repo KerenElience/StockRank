@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""量价因子面板构建：alpha101 + gtja191 的全量重算与增量更新。
+"""因子面板构建：alpha101 + gtja191 + custom（含基本面质量）的全量重算与增量更新。
 
 从 data/ohlcv_origin.duckdb 读取日线，派生 vwap / advN 等基础列后按因子列批
 计算，输出按年分区的 year=YYYY/YYYY.parquet。增量更新只计算旧面板最后交易日
@@ -34,8 +34,9 @@ import pyarrow.parquet as pq
 PROJECT_DIR = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
-from scripts.data.parse import ORIGIN_DB, RAW_PAENL
-from scripts.data.utils import MAINBOARD_PREFIX
+from scripts.common.panel import panel_glob
+from scripts.common.paths import FINANCIAL_PIT, ORIGIN_DB, RAW_PAENL, SW_INDUSTRY
+from scripts.common.universe import MAINBOARD_PREFIX
 
 logger = logging.getLogger("build_feature_panel")
 ADV_WINDOWS = (5, 10, 15, 20, 30, 40, 50, 60, 81, 120, 150, 180)
@@ -45,16 +46,9 @@ MERGE_BLOCK_ROWS = 200_000
 WARMUP_DATES = 450
 
 
-def panel_glob(path: str | Path) -> Path:
-    """面板路径 → polars 扫描路径：目录返回 **/*.parquet，文件原样返回。"""
-    path = Path(path)
-    return path / "**" / "*.parquet" if path.is_dir() else path
-
-
 def registered_factor_ids(skip: list[str] = []) -> tuple[list[str], dict]:
     """导入因子包触发注册，返回 (因子 id 列表, id → FactorEntry)。"""
-    from src.factors import alpha101, gtja191  # noqa: F401
-    from src.factors.custom import fund79  # noqa: F401
+    from src.factors import alpha101, gtja191, custom  # noqa: F401
     from src.factors.registry import list_all_factors
 
     factors = {k: v for k, v in list_all_factors().items() if k not in skip}
@@ -69,25 +63,35 @@ class MarketLoader:
     """日线读取：窗口装载、最新交易日探测、预热起点计算。"""
 
     CONTRACT = """
-    SELECT stock_code,
-           date AS trade_date,
-           open * adj_factor AS open,
-           high * adj_factor AS high,
-           low * adj_factor AS low,
-           close * adj_factor AS close,
-           close AS close_raw,
-           pct_chg / 100 AS returns,
-           volume / 10 AS volume,
-           amount,
-           adj_factor,
-           close_raw * total_share AS cap,
-           pe_ttm, pb, ps_ttm, dv_ttm,
-           float_share, free_float_share, total_share,
-           industry_lvl2 AS industry,
-           leaf_industry AS sub_industry
-    FROM stock_daily
-    WHERE date >= ? AND date <= ?{limit}
-    ORDER BY CAST(date AS DATE), stock_code
+    SELECT s.stock_code,
+           s.date AS trade_date,
+           s.open * s.adj_factor AS open,
+           s.high * s.adj_factor AS high,
+           s.low * s.adj_factor AS low,
+           s.close * s.adj_factor AS close,
+           s.close AS close_raw,
+           s.pct_chg / 100 AS returns,
+           s.volume / 10 AS volume,
+           s.amount,
+           s.adj_factor,
+           close_raw * s.free_float_share AS cap,
+           COALESCE(s.pe_ttm, s.close / NULLIF(f.eps_ttm, 0)) AS pe_ttm,
+           s.pb,
+           COALESCE(s.ps_ttm, s.close / NULLIF(f.revenue_ps, 0)) AS ps_ttm,
+           s.dv_ttm,
+           s.float_share, s.free_float_share, s.total_share,
+           f.roe_report,
+           f.np_margin, f.gp_margin, f.ebit_to_or, f.net_profit,
+           f.cfo_to_np, f.cfo_to_or, f.dupont_asset_turn,
+           f.tangible_asset_to_asset,
+           sw.sw_lvl1_code AS industry,
+           sw.sw_lvl2_code AS sub_industry
+    FROM stock_daily s
+    LEFT JOIN read_parquet('{sw_path}') sw
+      ON sw.stock_code = s.stock_code AND sw.date = s.date
+    {fin_join}
+    WHERE s.date >= ? AND s.date <= ?{limit}
+    ORDER BY CAST(s.date AS DATE), s.stock_code
     """
 
     def __init__(self, db_path: str | Path):
@@ -125,20 +129,77 @@ class MarketLoader:
             return first_date
         return row[0] if isinstance(row[0], dt.date) else dt.date.fromisoformat(str(row[0]))
 
+    @staticmethod
+    def _financial_join() -> str:
+        """财务字段的公告日 as-of join；面板缺失时用空连接占位。
+
+        ``financial_pit.parquet`` 的 profit source 每股票-报告期一行，带
+        ``pub_date``；取 ``s.date >= pub_date`` 的最近一条，保证只用当日
+        收盘前可见的财报（最近季报的 TTM）。注入 ``roe_report``（TTM ROE）、
+        ``eps_ttm`` 与 ``revenue_ps``（TTM 每股营收，用于 pe/ps 缺失兜底），
+        以及 ``fund_*`` 质量因子所需的 np_margin / gp_margin / ebit_to_or /
+        net_profit / cfo_to_np / cfo_to_or / dupont_asset_turn /
+        tangible_asset_to_asset。面板缺失时各列全空。
+        """
+        if not FINANCIAL_PIT.exists():
+            logger.warning("财务 PIT 面板 %s 不存在，财务兜底字段置空", FINANCIAL_PIT)
+            return ("LEFT JOIN (SELECT NULL::VARCHAR AS stock_code,"
+                    " NULL::DATE AS pub_date, NULL::DOUBLE AS roe_report,"
+                    " NULL::DOUBLE AS eps_ttm, NULL::DOUBLE AS revenue_ps,"
+                    " NULL::DOUBLE AS np_margin, NULL::DOUBLE AS gp_margin,"
+                    " NULL::DOUBLE AS ebit_to_or, NULL::DOUBLE AS net_profit,"
+                    " NULL::DOUBLE AS cfo_to_np, NULL::DOUBLE AS cfo_to_or,"
+                    " NULL::DOUBLE AS dupont_asset_turn,"
+                    " NULL::DOUBLE AS tangible_asset_to_asset) f"
+                    " ON FALSE")
+        fin_path = FINANCIAL_PIT.as_posix().replace("'", "''")
+        # financial_pit 是 5 个 source 的长表，同一 (stock, stat_date, pub_date)
+        # 的财务字段分散在不同 source 行；先按报告期合并，再取公告日内最新报告期。
+        wide = (
+            " SELECT stock_code, stat_date, pub_date,"
+            " max(roe_ttm) AS roe_ttm, max(eps_ttm) AS eps_ttm,"
+            " max(mb_revenue) AS mb_revenue, max(total_share) AS total_share,"
+            " max(np_margin) AS np_margin, max(gp_margin) AS gp_margin,"
+            " max(ebit_to_or) AS ebit_to_or, max(net_profit) AS net_profit,"
+            " max(cfo_to_np) AS cfo_to_np, max(cfo_to_or) AS cfo_to_or,"
+            " max(dupont_asset_turn) AS dupont_asset_turn,"
+            " max(tangible_asset_to_asset) AS tangible_asset_to_asset"
+            f" FROM read_parquet('{fin_path}')"
+            " GROUP BY stock_code, stat_date, pub_date"
+        )
+        return (
+            "ASOF LEFT JOIN ("
+            " SELECT stock_code, pub_date,"
+            " roe_ttm / 100.0 AS roe_report,"
+            " eps_ttm,"
+            " mb_revenue / NULLIF(total_share, 0) AS revenue_ps,"
+            " np_margin, gp_margin, ebit_to_or, net_profit,"
+            " cfo_to_np, cfo_to_or, dupont_asset_turn,"
+            " tangible_asset_to_asset"
+            f" FROM ({wide})"
+            " QUALIFY row_number() OVER ("
+            "PARTITION BY stock_code, pub_date ORDER BY stat_date DESC) = 1"
+            ") f ON s.stock_code = f.stock_code AND s.date >= f.pub_date")
+
     def load(self, start: str | dt.date, end: str | dt.date,
              limit_dates: int = 0) -> pl.DataFrame:
         """读取区间日线并派生 vwap / advN，仅保留沪深主板且行业分类非空的股票。"""
         limit_sql = ""
         params: list = [start, end]
         if limit_dates > 0:
-            limit_sql = (" AND date IN (SELECT DISTINCT date FROM stock_daily"
+            limit_sql = (" AND s.date IN (SELECT DISTINCT date FROM stock_daily"
                          " WHERE date <= ? ORDER BY date DESC LIMIT ?)")
             params += [end, limit_dates]
             logger.info("试算模式: 保留最近 %d 个交易日", limit_dates)
 
+        sw_path = SW_INDUSTRY.as_posix().replace("'", "''")
+        fin_join = self._financial_join()
         con = self.connect()
         try:
-            panel = con.execute(self.CONTRACT.format(limit=limit_sql), params).pl()
+            panel = con.execute(
+                self.CONTRACT.format(limit=limit_sql, sw_path=sw_path,
+                                     fin_join=fin_join),
+                params).pl()
         finally:
             con.close()
 
@@ -432,11 +493,33 @@ class FactorPanelBuilder:
         frame.write_parquet(path, compression="zstd", compression_level=5)
         return path
 
+def update_feature_panel(duckdb_path: str | None = None,
+                         panel_path: str | Path | None = None,
+                         end_date: str | None = None,
+                         batch_cols: int = 20,
+                         warmup_days: int | None = None,
+                         column_config: str | Path | None = None) -> dict:
+    """增量计算量价因子并写回面板，返回 ``{"status", ...}``。
+
+    ``column_config`` 为剔除列 JSON（键 ``drop``），需与全量构建时一致。
+    status 取值：full / ok / no-data / up-to-date / error。
+    """
+    skip = []
+    if column_config is not None:
+        skip = json.loads(Path(column_config).read_text(encoding="utf-8"))["drop"]
+    builder = FactorPanelBuilder(
+        duckdb_path or ORIGIN_DB,
+        panel_path or RAW_PAENL,
+        batch_cols=batch_cols,
+        skip_col=skip,
+        warmup_dates=WARMUP_DATES if warmup_days is None else warmup_days,
+    )
+    return builder.update(end_date)
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="量价因子面板构建（alpha101 + gtja191）")
-    ap.add_argument("--db-path", default=str(ORIGIN_DB), help="DuckDB 日线库路径")
-    ap.add_argument("--out", default=None, help="输出目录，按年写成 year=YYYY/YYYY.parquet")
+    ap = argparse.ArgumentParser(description="因子面板构建（alpha101 + gtja191 + custom）")
+    ap.add_argument("--db-path", default=ORIGIN_DB, type = Path, help="DuckDB 日线库路径")
+    ap.add_argument("--out", default=RAW_PAENL, type = Path, help="输出目录，按年写成 year=YYYY/YYYY.parquet")
     ap.add_argument("--start", default="2001-01-01", help="全量构建的起始日期")
     ap.add_argument("--end", default=None, help="截止日期（默认库中最后交易日）")
     ap.add_argument("--column-config", default=None, type = Path, 
@@ -466,10 +549,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.out is None and (args.limit_dates or args.limit_stocks):
         logger.error("试算模式会覆盖正式面板的年分区，请用 --out 指定临时目录")
         return 1
-    out_dir = Path(args.out or RAW_PAENL)
-    if args.column_config is not None:
-        skip = json.loads(args.column_config.read_text())["drop"]
-    builder = FactorPanelBuilder(args.db_path, out_dir, args.batch_cols, skip, 
+    skip = (json.loads(args.column_config.read_text())["drop"]
+            if args.column_config is not None else [])
+    builder = FactorPanelBuilder(args.db_path, args.out, args.batch_cols, skip, 
                                  args.warmup_dates)
     logger.info("输出列清单: %d 列（键列 %d + 因子 %d）", len(builder.out_cols),
                 len(KEY_COLS), len(builder.ids))
@@ -481,9 +563,9 @@ def main(argv: list[str] | None = None) -> int:
     if result["status"] == "error":
         return 1
     if not args.incremental:
-        size = sum(p.stat().st_size for p in out_dir.glob("year=*/*.parquet"))
-        logger.info("面板 %s: %d 个年分区, %.1f MB", out_dir,
-                    len(list(out_dir.glob("year=*"))), size / 1e6)
+        size = sum(p.stat().st_size for p in args.out.glob("year=*/*.parquet"))
+        logger.info("面板 %s: %d 个年分区, %.1f MB", args.out,
+                    len(list(args.out.glob("year=*"))), size / 1e6)
     return 0
 
 if __name__ == "__main__":

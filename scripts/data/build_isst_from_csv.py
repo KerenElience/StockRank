@@ -30,7 +30,7 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from parse import STATUS_DB  # noqa: E402
+from scripts.common.paths import STATUS_DB  # noqa: E402
 
 TABLE = "st_daily"
 NAME = "名称"

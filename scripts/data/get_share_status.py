@@ -26,8 +26,8 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from duckdb_connection_pool import get_db_manager
-from parse import STATUS_DB, ORIGIN_DB
+from scripts.common.duckdb_pool import get_db_manager
+from scripts.common.paths import STATUS_DB, ORIGIN_DB
 
 logger = logging.getLogger("st_utils")
 

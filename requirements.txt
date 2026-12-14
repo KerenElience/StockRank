@@ -4,6 +4,7 @@ polars
 pyarrow
 duckdb
 pandas
+xlrd
 numpy
 lightgbm
 xgboost

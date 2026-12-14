@@ -27,7 +27,7 @@ PROJECT_DIR = Path(__file__).resolve().parent.parent.parent
 if str(PROJECT_DIR) not in sys.path:
     sys.path.insert(0, str(PROJECT_DIR))
 
-from parse import ORIGIN_DB, STATUS_DB  # noqa: E402
+from scripts.common.paths import ORIGIN_DB, STATUS_DB  # noqa: E402
 
 TABLE = "st_daily"
 UNIVERSES = ("table", "all")

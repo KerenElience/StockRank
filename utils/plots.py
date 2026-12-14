@@ -903,7 +903,7 @@ def plot_style_exposure(exposure, *, window: int = 60,
 
 def plot_attribution(attribution, *, title: str = "Barra 收益归因",
                      figsize=(12, 5.2)):
-    """把行业/市场、风格、特异三项累计贡献画成堆叠面积。
+    """把市场、风格、行业、特异四项累计贡献画成堆叠面积。
 
     Args:
         attribution: ``metric.factor_attribution`` 的输出
@@ -913,19 +913,21 @@ def plot_attribution(attribution, *, title: str = "Barra 收益归因",
     t = _ready()
     df = metric.to_frame(attribution).sort_values("trade_date")
     x = pd.to_datetime(df["trade_date"])
-    parts = df[["industry", "style", "specific"]].cumsum() * 100
+    parts = df[["market", "style", "industry", "specific"]].cumsum() * 100
     total = parts.sum(axis=1)
 
     fig, ax = plt.subplots(figsize=figsize)
     fig.subplots_adjust(left=0.08, right=0.93, top=0.88, bottom=0.14)
-    ax.stackplot(x, parts["industry"], parts["style"], parts["specific"],
-                 colors=[t.color(0), t.color(1), t.color(2)], alpha=0.75,
-                 labels=["行业/市场", "风格", "特异"], linewidth=0)
+    ax.stackplot(x, parts["market"], parts["style"], parts["industry"],
+                 parts["specific"],
+                 colors=[t.color(0), t.color(1), t.color(2), t.color(3)],
+                 alpha=0.75, labels=["市场", "风格", "行业", "特异"],
+                 linewidth=0)
     ax.plot(x, total, color=t.ink, linewidth=1.4, label="合计", zorder=4)
     ax.axhline(0, color=t.axis, linewidth=1.0)
     ax.set_ylabel("累计贡献（%）")
     ax.set_title(title, loc="left", pad=12)
-    ax.legend(loc="upper left", ncol=4)
+    ax.legend(loc="upper left", ncol=5)
     _clean(ax, t)
     _label_end(ax, x.iloc[-1], total.iloc[-1], f"{total.iloc[-1]:.0f}%", t.ink)
     return fig

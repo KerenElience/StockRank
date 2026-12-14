@@ -13,7 +13,11 @@
         {
             "raw_factor_panel": "data/factors/rawpanel_by_year",
             "rankz_factor_panel": "data/factors/cleanpanel_by_year",
-            "valuation_limit_panel": "data/factors/valuation_limit.parquet"
+            "valuation_limit_panel": "data/factors/valuation_limit.parquet",
+            "sw_industry_panel": "data/sw_industry.parquet",
+            "financial_pit_panel": "data/financial_pit.parquet",
+            "fina_indicator_source": "data/fina_indicator",
+            "risk_free_panel": "data/risk_free.parquet"
         }
     }
 ]

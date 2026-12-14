@@ -6,7 +6,7 @@
 * ``backtest_curves``      回测日收益 → 净值曲线
 * ``industry_weights``     逐日持仓 → 分周期行业权重
 * ``industry_table``       行业权重 → 宽表（尾部行业并入「其他」）
-* ``load_industry_names``  tdx 行业代码 → 中文名
+* ``load_industry_names``  申万一级行业代码 → 中文名
 * ``ic_series``            日 IC → 分周期均值
 * ``ic_rolling``           日 IC → 滚动均值与滚动 ICIR
 * ``rolling_ir``           日主动收益 → 滚动信息比率
@@ -123,17 +123,23 @@ def industry_table(weights, max_nodes: int = 10,
 
 
 def load_industry_names(path: str | Path | None = None) -> dict[str, str]:
-    """读取 tdx 行业映射表，返回 ``{lvl2 代码: 中文名}``。
+    """读取申万 PIT 行业面板，返回 ``{一级行业代码: 中文名}``。
 
     Args:
-        path: 映射表路径，默认 ``data/tdx_industry_map.parquet``
+        path: 行业面板路径，默认 ``conf.json`` 的 ``sw_industry_panel``
     """
     import polars as pl
 
     if path is None:
-        path = Path(__file__).resolve().parent.parent / "data" / "tdx_industry_map.parquet"
-    df = pl.read_parquet(path).select(["lvl2", "lvl2_name"]).unique()
-    return dict(zip(df["lvl2"].to_list(), df["lvl2_name"].to_list()))
+        from scripts.common.paths import SW_INDUSTRY
+
+        path = SW_INDUSTRY
+    df = (pl.read_parquet(path)
+          .select(["sw_lvl1_code", "sw_lvl1"])
+          .drop_nulls()
+          .unique())
+    return dict(zip(df["sw_lvl1_code"].to_list(),
+                    df["sw_lvl1"].to_list()))
 
 
 # ---------------------------------------------------------------------------
@@ -460,7 +466,7 @@ def portfolio_exposure(model, holdings) -> pd.DataFrame:
     """按持仓权重汇总 Barra 风格暴露，返回逐日长表。"""
     date_map = {d: i for i, d in enumerate(model.panel.dates)}
     code_map = {c: j for j, c in enumerate(model.panel.codes)}
-    styles = model.names[len(model.industries):]
+    styles = model.names[1:1 + model.exposure.shape[2]]
     df = to_frame(holdings)
     rows = []
     for date, sub in df.groupby("trade_date"):
@@ -486,11 +492,10 @@ def portfolio_exposure(model, holdings) -> pd.DataFrame:
 
 
 def factor_attribution(model, holdings) -> pd.DataFrame:
-    """按 Barra 行业、风格与特异三项拆解组合的前瞻收益。"""
+    """按 Barra 市场、风格、行业与特异四项拆解组合的前瞻收益。"""
     date_map = {d: i for i, d in enumerate(model.panel.dates)}
     code_map = {c: j for j, c in enumerate(model.panel.codes)}
-    n_ind = len(model.industries)
-    k_all = len(model.names)
+    k_style = model.exposure.shape[2]
     df = to_frame(holdings)
     rows = []
     for date, sub in df.groupby("trade_date"):
@@ -505,25 +510,24 @@ def factor_attribution(model, holdings) -> pd.DataFrame:
             continue
         cols, w = cols[ok], w[ok]
         ind = model.ind[t, cols]
-        exp = model.exposure[t, cols]
         fwd = model.forward[t, cols]
-        sel = (ind >= 0) & np.isfinite(fwd) & np.isfinite(exp).all(axis=1)
+        sel = (ind >= 0) & np.isfinite(fwd)
         if not sel.any():
             continue
-        ind, exp, fwd, w = ind[sel], exp[sel], fwd[sel], w[sel]
+        ind, fwd, w = ind[sel], fwd[sel], w[sel]
         w = w / w.sum()
+        # design 为完整 [1 | 风格 | 行业哑变量]，缺失风格按行业内均值补齐
+        design = model.design(t)[cols[sel]]
+        exp = design[:, 1:1 + k_style]
         factor = model.factor[t]
-        industry = float(np.bincount(ind, weights=w, minlength=n_ind)
-                         @ factor[:n_ind])
-        style = float((w @ exp) @ factor[n_ind:])
-        design = np.zeros((int(sel.sum()), k_all))
-        design[np.arange(int(sel.sum())), ind] = 1.0
-        design[:, n_ind:] = exp
+        market = float(factor[0] * w.sum())
+        style = float((w @ exp) @ factor[1:1 + k_style])
+        industry = float(w @ factor[1 + k_style:][ind])
         specific = float(w @ (fwd - design @ factor))
-        rows.append((pd.Timestamp(date), industry, style, specific,
-                     industry + style + specific))
-    return pd.DataFrame(rows, columns=["trade_date", "industry", "style",
-                                       "specific", "total"])
+        rows.append((pd.Timestamp(date), market, style, industry, specific,
+                     market + style + industry + specific))
+    return pd.DataFrame(rows, columns=["trade_date", "market", "style",
+                                       "industry", "specific", "total"])
 
 
 def rolling_performance(frame, *, window: int = 60) -> pd.DataFrame:

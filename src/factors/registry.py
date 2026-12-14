@@ -56,10 +56,10 @@ __all__ = [
 
 
 # Clip limit for factor outputs. Any finite value outside this range is treated
-# as overflow / numerical artifact and clipped. ±1e6 leaves plenty of room for
+# as overflow / numerical artifact and clipped. ±1e15 leaves plenty of room for
 # legitimate-but-large factor values (e.g. alpha_083 swings to ±30k on real data)
 # while catching overflow cases like gtja_017 reaching 1e+302 from `rank ^ delta`.
-FACTOR_CLIP_LIMIT: float = 1.0e6
+FACTOR_CLIP_LIMIT: float = 1.0e15
 
 
 def sanitize_factor_series(series: pl.Series) -> pl.Series:
@@ -68,7 +68,7 @@ def sanitize_factor_series(series: pl.Series) -> pl.Series:
     Defends downstream consumers (``np.percentile``, cross-section z-score,
     ML training) against factor-library overflow / divide-by-zero artifacts:
         - ±inf | NaN → null (numpy's percentile returns nan + warns on inf input)
-        - |x| > 1e6 → clipped (gtja_017's ``rank ^ delta`` blew up to 1e+302)
+        - |x| > 1e15 → clipped (gtja_017's ``rank ^ delta`` blew up to 1e+302)
         - finite, in-range → unchanged
 
     Non-float inputs (标记列等) 不做 inf/nan 判定与截断，只统一转成 Float32。

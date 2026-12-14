@@ -1,0 +1,28 @@
+{
+    "drop": [
+"alpha005", "alpha015", "alpha020", "alpha024", "alpha027",
+"alpha042", "alpha043", "alpha051", "alpha052", "alpha055",
+"alpha057", "alpha061", "alpha062", "alpha065", "alpha070",
+"alpha074", "alpha081", "alpha083", "alpha093", "alpha094",
+"alpha101", "amt_ratio_20", "bp_rank_cs", "dv_filled", "dv_yield_rel",
+"ep_rank_cs", "ffr_logit", "ffr_rank_cs", "gtja_004", "gtja_005",
+"gtja_007", "gtja_012", "gtja_013", "gtja_016", "gtja_017",
+"gtja_020", "gtja_024", "gtja_029", "gtja_030", "gtja_031",
+"gtja_032", "gtja_033", "gtja_034", "gtja_037", "gtja_038",
+"gtja_039", "gtja_042", "gtja_046", "gtja_049", "gtja_050",
+"gtja_051", "gtja_056", "gtja_059", "gtja_062", "gtja_066",
+"gtja_072", "gtja_076", "gtja_077", "gtja_079", "gtja_082",
+"gtja_083", "gtja_085", "gtja_086", "gtja_093", "gtja_096",
+"gtja_098", "gtja_099", "gtja_100", "gtja_101", "gtja_104",
+"gtja_105", "gtja_107", "gtja_108", "gtja_112", "gtja_114",
+"gtja_115", "gtja_117", "gtja_120", "gtja_123", "gtja_124",
+"gtja_125", "gtja_126", "gtja_129", "gtja_136", "gtja_139",
+"gtja_142", "gtja_143", "gtja_144", "gtja_147", "gtja_148",
+"gtja_149", "gtja_150", "gtja_151", "gtja_152", "gtja_153",
+"gtja_154", "gtja_157", "gtja_160", "gtja_163", "gtja_165",
+"gtja_167", "gtja_169", "gtja_170", "gtja_173", "gtja_174",
+"gtja_175", "gtja_176", "gtja_184", "gtja_187", "gtja_189",
+"gtja_191", "mkt_breadth", "pb_rank_ind", "pe_missing", "pe_rank_ind",
+"sp_rank_cs", "turnover_float", "turnover_free_std20", "turnover_ratio_20"
+]
+}
