@@ -23,9 +23,6 @@ from scripts.portfolio.utils import *
 
 logger = logging.getLogger("risk_model")
 
-EIGEN_SHRINK = 0.5
-VOL_FLOOR = 0.5
-VOL_CEILING = 2.0
 STYLE = ["Beta", "Momentum", "Size", "EarningsYield", "ResidualVol",
          "Growth", "BookToPrice", "Leverage", "Liquidity", "NonlinearSize"]
 
@@ -34,6 +31,9 @@ WINSOR = 3.0
 MIN_BETA_OBS = 120
 MIN_STOCKS = 200
 SHRINK_K = 40
+EIGEN_SHRINK = 0.5
+VOL_FLOOR = 0.5
+VOL_CEILING = 2.0
 
 # CNE5 descriptor parameters
 BETA_WINDOW = 252
@@ -48,6 +48,40 @@ CMRA_MONTH_LEN = 21
 RESVOL_WEIGHTS = (0.74, 0.16, 0.10)
 LIQUIDITY_WEIGHTS = (0.35, 0.35, 0.30)
 LEVERAGE_WEIGHTS = (0.38, 0.35, 0.27)
+
+def eigen_adjust(cov: np.ndarray, shrink: float = EIGEN_SHRINK) -> np.ndarray:
+    """低于均值的特征值向均值收缩，缩放后保持协方差矩阵的迹。"""
+    value, vector = np.linalg.eigh((cov + cov.T) / 2.0)
+    mean = value.mean()
+    adjusted = np.where(value < mean, value + shrink * (mean - value), value)
+    adjusted *= value.sum() / adjusted.sum()
+    return (vector * np.maximum(adjusted, 1e-12)) @ vector.T
+
+
+def volatility_adjust(cov: np.ndarray, factor: np.ndarray, end: int,
+                      window: int = TRADING_DAYS,
+                      floor: float = VOL_FLOOR,
+                      ceiling: float = VOL_CEILING) -> np.ndarray:
+    """近 252 日因子收益的 Mahalanobis 尺度校准（CNE5 VRA 的稳健近似）。
+
+    用 ``stat`` 的 99% Winsorized mean 除以因子数估计尺度，允许上调或下调，
+    并限制在 ``[floor, ceiling]``；完整 CNE5 VRA 的模拟/Eigenfactor 步骤
+    未实现，见模块 docstring。
+    """
+    recent = factor[max(0, end - window + 1): end + 1]
+    recent = recent[np.isfinite(recent).all(axis=1)]
+    if recent.shape[0] < 60:
+        return cov
+    stat = np.einsum("ij,jk,ik->i", recent, np.linalg.pinv(cov), recent)
+    stat = stat[np.isfinite(stat)]
+    if stat.size < 20:
+        return cov
+    k = cov.shape[0]
+    # Winsorized mean：保留尾部信息，但不让单个极端统计量主导尺度
+    upper = max(float(np.percentile(stat, 99.0)), 1.0)
+    winsor = np.clip(stat, 0.0, upper)
+    scale = np.sqrt(max(float(np.mean(winsor)) / k, 1e-12))
+    return cov * float(np.clip(scale, floor, ceiling)) ** 2
 
 
 def load_panel(start: dt.date, end: dt.date, db: Path = ORIGIN_DB,

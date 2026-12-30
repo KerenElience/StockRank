@@ -4,7 +4,7 @@
 每个 seed 先做当日 rank 分位，再等权平均，与 rolling_train 的融合口径一致。
 输出 CSV 按分数降序，附带当日行情（收盘价、昨收、涨跌幅）与策略过滤所需字段：
 ``free_float_mv``（``stock_daily`` 的 ``close×free_float_share``，与回测
-``size_band`` 同口径）、``amihud_log``、``turnover_free_ma20``、
+市值分位/绝对市值过滤同口径）、``amihud_log``、``turnover_free_ma20``、
 ``suspend``/``isST``/``open_limit_up`` 以及 ``delist``/``buyable``
 （口径同 backtest.Market.frame）。
 
@@ -184,17 +184,18 @@ def main(argv: list[str] | None = None) -> int:
                 .with_columns(
                     pl.lit(label).alias("period"),
                     pl.col("name").str.contains("退").fill_null(False)
-                      .cast(pl.Int8).alias("delist"))
+                      .cast(pl.Int8).alias("delist"),
+                    pl.col("stock_code").str.extract(r"[0-9]+",0).alias("stock_code"),
+                    ((pl.col("free_float_mv").log() - pl.col("free_float_mv").log().mean())/ pl.col("free_float_mv").log().std()).alias("free_float_mv"))
                 .with_columns(
                     (pl.col("close").is_not_null()
                      & (pl.col("suspend").fill_null(0) != 1)
                      & (pl.col("isST").fill_null(0) != 1)
-                     & (pl.col("open_limit_up").fill_null(0) == 0)
-                     & (pl.col("delist") == 0)).cast(pl.Int8).alias("buyable"),
+                     & (pl.col("free_float_mv").gt(-0.03))
+                     & (pl.col("delist") == 0)).cast(pl.Int8).alias("suggest stock"),
                     pl.col("score").rank(descending=True).cast(pl.Int32).alias("rank"))
                 .select("rank", "trade_date", "stock_code", "name", "close",
-                        "prev_close", "pct_chg", "score",
-                        "free_float_mv", "turnover_free_ma20")
+                        "prev_close", "pct_chg", "score", "free_float_mv", "suggest stock")
                 .sort("score", descending=True))
 
     dst = args.out or run / f"predictions_{date:%Y%m%d}.csv"

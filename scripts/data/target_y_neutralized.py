@@ -18,6 +18,9 @@ Per spec §2:
 y_excess = log(open[t+1+d]/open[t+1]) - log(benchmark[t+1+d]/benchmark[t+1])
 benchmark use daily averge returns
 
+输出每个持有期 d 的 ret_d、y_excess_d、y_resid d、gaussian_rank{d} 与
+等频分桶 relevance{d}（0 最差、n_buckets-1 最好）；中间列 y_rank_pct{d} 不落盘。
+
 T+1 comes directly from realized_returns. T+2 and T+3 are obtained by
 self-shifting the same table on trade_date: at anchor trade_date D,
 T+2 == realized_returns[trade_date == D's next trading day]'s pct_chg_t_plus_1.
@@ -31,6 +34,7 @@ import argparse
 import duckdb
 import logging
 import sys
+import numpy as np
 from pathlib import Path
 
 import polars as pl
@@ -46,6 +50,7 @@ from scripts.common.windows import HOLD_DAYS
 
 logger = logging.getLogger(__name__)
 
+N_BUCKETS = 32
 DEFAULT_PRICE_LIMIT = PROJECT_DIR / "data" / "price_limit.parquet"
 DEFAULT_OUT = PROJECT_DIR / "data" / "target_y_neutralized.parquet"
 
@@ -87,7 +92,8 @@ def linear_neutral_resid(y: pl.Expr, lc: pl.Expr) -> pl.Expr:
 
 def compute_returns(db_path: Path, status_path: Path,
                     price_limit_path: Path,
-                    entry_lag: int = 1, shift_days: list = None):
+                    entry_lag: int = 1, shift_days: list = None,
+                    n_buckets: int = N_BUCKETS):
     """
     Calculate returns
 
@@ -97,13 +103,16 @@ def compute_returns(db_path: Path, status_path: Path,
         - price_limit_path: parquet contained limit_up, limit_down
         - entry_lag: how many days will buy the stock.
         - shift_days: used future D days to calculate the profit.
+        - n_buckets: relevance 等频分桶数（2~127）。
 
     Return:
         - returns pl.DataFrame
     """
+    if not 2 <= n_buckets <= 127:
+        raise ValueError(f"n_buckets 必须在 2~127 之间，当前 {n_buckets}")
     if shift_days is None:
         shift_days = list(HOLD_DAYS)
-    logger.info(f"默认计算{shift_days}持仓日对数收益及其rank")
+    logger.info(f"默认计算{shift_days}持仓日对数收益及其rank（n_buckets={n_buckets}）")
     sw_path = SW_INDUSTRY.as_posix().replace("'", "''")
     con = duckdb.connect(db_path)
     query = f"""
@@ -139,9 +148,9 @@ def compute_returns(db_path: Path, status_path: Path,
 
     #t+1日入场时涨停或t+1日一字板涨跌停无法买进(跌停视为买不到)
     entry_limit_up = (
-        pl.col("open_limit_up").shift(-1).over("stock_code").fill_null(0) |
-        pl.col("one_line_up").shift(-1).over("stock_code").fill_null(0) |
-        pl.col("one_line_down").shift(-1).over("stock_code").fill_null(0)
+        (pl.col("open_limit_up").shift(-1).over("stock_code").fill_null(0) == 1)
+        | (pl.col("one_line_up").shift(-1).over("stock_code").fill_null(0) == 1)
+        | (pl.col("one_line_down").shift(-1).over("stock_code").fill_null(0) == 1)
     )
 
     # 中性化样本：市值、行业与上市天数均有效
@@ -155,7 +164,7 @@ def compute_returns(db_path: Path, status_path: Path,
     for d in shift_days:
         # t+d日跌停，无法卖出
         exit_limit_down = (
-            pl.col("limit_down").shift(-d-entry_lag).over("stock_code").fill_null(False)
+            pl.col("limit_down").shift(-d-entry_lag).over("stock_code").fill_null(0) == 1
         )
         # 持有日内停牌(t+1 到 t+d)
         hold_suspend = pl.sum_horizontal([
@@ -210,14 +219,19 @@ def compute_returns(db_path: Path, status_path: Path,
         )
 
         df = df.with_columns(
-            ((pl.col(f"y_rank{d}") - 0.5) / pl.col(f"N_valid{d}")).alias(f"y_rank_pct{d}")
-        ).with_columns(
-            pl.col(f"y_rank_pct{d}")
-            .map_batches(lambda s: norm.ppf(s.to_numpy()), return_dtype=pl.Float32)
-            .alias(f"gaussian_rank{d}")
-        ).with_columns(
-            pl.col(f"gaussian_rank{d}").fill_nan(None).alias(f"gaussian_rank{d}")
-        ).drop([f"y_invalid{d}", f"y_valid{d}", f"y_rank{d}", f"y_rank_pct{d}", f"N_valid{d}"])
+            ((pl.col(f"y_rank{d}") - 0.5) / pl.col(f"N_valid{d}")).alias(f"__rank_pct{d}")
+        )
+        rank_pct = df[f"__rank_pct{d}"].to_numpy()
+        gaussian_rank_series = pl.Series(
+            f"gaussian_rank{d}", norm.ppf(rank_pct).astype(np.float32)
+        ).fill_nan(None)
+        df = df.with_columns(
+            gaussian_rank_series,
+            (pl.col(f"__rank_pct{d}") * n_buckets)
+            .floor().clip(0, n_buckets - 1).cast(pl.Int8)
+            .alias(f"relevance{d}"),
+        ).drop([f"y_invalid{d}", f"y_valid{d}", f"y_rank{d}",
+                f"__rank_pct{d}", f"N_valid{d}"])
         logger.info("output: %d rows  dates=%d  stocks=%d hold days: %d\n" \
                     "rank: gaussian_rank_mean=%.6f gaussian_rank_std=%.6f",
                     len(df), df["trade_date"].n_unique(), df["stock_code"].n_unique(), d,
@@ -238,12 +252,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--status", default=STATUS_DB, type=Path)
     ap.add_argument("--price-limit", default=DEFAULT_PRICE_LIMIT, type=Path)
     ap.add_argument("--entry-lag", default=1, type=int)
-    ap.add_argument("--shift-days", default=None, type=list[int], help=f"If is None, will fill with {list(HOLD_DAYS)}")
+    ap.add_argument("--shift-days", default=None, type=int, nargs="+",
+                    help=f"If is None, will fill with {list(HOLD_DAYS)}")
+    ap.add_argument("--n-buckets", default=N_BUCKETS, type=int,
+                    help="relevance 等频分桶数（2~127，默认 32）")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT,
                     help="Defaults to data/target_y_neutralized.parquet")
     args = ap.parse_args(argv)
 
-    out = compute_returns(args.db_path, args.status, args.price_limit, args.entry_lag, args.shift_days)
+    out = compute_returns(args.db_path, args.status, args.price_limit, args.entry_lag, args.shift_days, args.n_buckets)
     out.write_parquet(args.out, compression="zstd", compression_level=8)
     logger.info("wrote %s (%.1f MB)", args.out, args.out.stat().st_size / 1e6)
     return 0

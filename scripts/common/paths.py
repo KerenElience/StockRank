@@ -13,15 +13,16 @@ def load_database(path: Path):
 
     raw_panel = ROOT / features["feature"]["raw_factor_panel"]
     clean_panel = ROOT / features["feature"]["rankz_factor_panel"]
+    orth_panel = ROOT / features["feature"]["orth_factor_panel"]
     valuation_limit = ROOT / features["feature"]["valuation_limit_panel"]
     sw_industry = ROOT / features["feature"]["sw_industry_panel"]
     financial_pit = ROOT / features["feature"]["financial_pit_panel"]
     fina_indicator = ROOT / features["feature"]["fina_indicator_source"]
     risk_free = ROOT / features["feature"]["risk_free_panel"]
 
-    return (origin, status, raw_panel, clean_panel, valuation_limit,
+    return (origin, status, raw_panel, clean_panel, orth_panel, valuation_limit,
             sw_industry, financial_pit, fina_indicator, risk_free)
 
 
-(ORIGIN_DB, STATUS_DB, RAW_PAENL, CLEAN_PANEL, VALUELIMIT_PANEL,
+(ORIGIN_DB, STATUS_DB, RAW_PAENL, CLEAN_PANEL, ORTH_PANEL, VALUELIMIT_PANEL,
  SW_INDUSTRY, FINANCIAL_PIT, FINA_INDICATOR, RISK_FREE) = load_database(ROOT / "conf.json")

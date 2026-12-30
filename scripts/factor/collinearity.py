@@ -1,7 +1,6 @@
 import sys
 import json
 import argparse
-import time
 import datetime as dt
 from pathlib import Path
 

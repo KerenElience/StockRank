@@ -5,6 +5,7 @@ import argparse
 import datetime as dt
 import json
 import logging
+import re
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -63,6 +64,53 @@ def slice_split(split: Split, rows: slice) -> Split:
     return Split(key=split.key.slice(start, stop - start),
                  x=None if split.x is None else split.x[start:stop],
                  y=None if split.y is None else split.y[start:stop],
+                 feature=split.feature)
+
+
+def trade_date_groups(trade_dates: pl.Series) -> np.ndarray:
+    """按升序交易日返回每个 query（单日截面）的样本数。
+
+    Args:
+        trade_dates: 已按 trade_date 升序排列的交易日序列。
+
+    Returns:
+        长度等于交易日数的 int32 数组，元素为每日样本数；组长度之和等于序列长度。
+    """
+    if not trade_dates.is_sorted():
+        raise ValueError("trade_dates 必须按 trade_date 升序排列")
+    values = trade_dates.to_numpy()
+    if values.size == 0:
+        return np.zeros(0, dtype=np.int32)
+    bounds = np.r_[0, np.flatnonzero(values[1:] != values[:-1]) + 1, values.size]
+    return np.diff(bounds).astype(np.int32)
+
+
+def label_horizon(label_col: str) -> int | None:
+    """提取标签列名末尾的期限数字（如 gaussian_rank10 -> 10）。"""
+    match = re.search(r"(\d+)$", label_col)
+    return int(match.group(1)) if match else None
+
+
+def ensure_integer_label(split: Split) -> Split:
+    """把排序模型的 relevance 标签转为非负 int32 并校验。
+
+    Args:
+        split: 已 dropna_label 的样本切片。
+
+    Returns:
+        标签转为 int32 的新 Split。
+    """
+    if split.y is None:
+        return split
+    values = np.asarray(split.y)
+    if not np.all(np.isfinite(values)):
+        raise ValueError("ranking 标签存在非有限值，请先 dropna_label")
+    rounded = np.round(values)
+    if not np.all(values == rounded):
+        raise ValueError("ranking 目标需要整数 relevance 标签（请使用 relevance{d} 列）")
+    if rounded.size and rounded.min() < 0:
+        raise ValueError("ranking relevance 标签不能为负")
+    return Split(key=split.key, x=split.x, y=rounded.astype(np.int32),
                  feature=split.feature)
 
 
@@ -247,6 +295,7 @@ def run_experiment(args: argparse.Namespace,
     assert val_start > end_time, (
         f"val_start ({val_start}) 必须晚于 train_end ({end_time})")
     target_col = args.target_col or DEFAULT_TARGET_COL
+    eval_col = getattr(args, "eval_target_col", None) or target_col
     logger.info("training: %s", params)
 
     train = load_slice(args.factor_panel, args.extra_panel, start_time, end_time,
@@ -263,12 +312,13 @@ def run_experiment(args: argparse.Namespace,
     summary = {
         "hold_days": args.hold_days,
         "target_col": target_col,
+        "eval_target_col": eval_col,
         "train_interval": [start_time, end_time],
         "valid_interval": [val_start, val_end],
         "params": params,
         "best_iteration": result.best_iter,
         "train_time_s": result.train_time,
-        "VAL_EFF": evaluate(val_pred, args.target, target_col, args.hold_days),
+        "VAL_EFF": evaluate(val_pred, args.target, eval_col, args.hold_days),
     }
 
     save_artifacts(args.out, val_pred, summary,

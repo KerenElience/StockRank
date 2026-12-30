@@ -22,12 +22,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.model.model_adapters import (MODEL_CHOICES, ModelAdapter,  # noqa: E402
-                                             build_adapter)
+                                             build_adapter, resolve_objective)
 from scripts.common.metrics import daily_rank_ic, ic_summary  # noqa: E402
+from scripts.common.schema import KEY_COL  # noqa: E402
 from scripts.common.windows import HOLD_DAYS  # noqa: E402
 from scripts.model.train_common import (TRAIN_EFF, Split,  # noqa: E402
+                                           ensure_integer_label, label_horizon,
                                            load_column_config, load_slice,
-                                           run_experiment)
+                                           run_experiment, trade_date_groups)
 
 logger = logging.getLogger(__name__)
 
@@ -79,6 +81,7 @@ class ExpandingFolds:
 class CVDataset:
     split: Split
     folds: list[Fold]
+    eval_y: np.ndarray | None = None
     train_pools: dict[int, Any] = field(default_factory=dict)
     valid_pools: dict[int, Any] = field(default_factory=dict)
 
@@ -93,6 +96,12 @@ class CVDataset:
     @property
     def dates(self) -> pl.Series:
         return self.split.key["trade_date"]
+
+    def groups_of(self, rows: slice) -> np.ndarray:
+        """返回指定行切片内按交易日连续分组的 group 长度。"""
+        start = rows.start or 0
+        stop = self.dates.len() if rows.stop is None else rows.stop
+        return trade_date_groups(self.dates.slice(start, stop - start))
 
     def release(self) -> None:
         self.train_pools.clear()
@@ -120,16 +129,19 @@ class FoldTrial:
 
 class FoldObjective:
     def __init__(self, adapter: ModelAdapter, dataset: CVDataset,
-                 rounds: int, early_stopping: int):
+                 rounds: int, early_stopping: int, objective=None):
         self.adapter = adapter
         self.dataset = dataset
         self.rounds = rounds
         self.early_stopping = early_stopping
+        self.objective = objective
 
     def __call__(self, trial: optuna.Trial) -> float:
-        params = self.adapter.suggest_params(trial)
+        params = self.adapter.suggest_params(trial, self.objective)
         fold_ics: list[pl.Series] = []
         best_iters: list[int] = []
+        eval_y = (self.dataset.eval_y if self.dataset.eval_y is not None
+                  else self.dataset.y)
 
         for index, fold in enumerate(self.dataset.folds):
             result = self.adapter.fit(params,
@@ -142,7 +154,7 @@ class FoldObjective:
                 "trade_date": self.dataset.dates.slice(fold.valid.start,
                                                        fold.valid.stop - fold.valid.start),
                 "score": pred,
-                "target": self.dataset.y[fold.valid],
+                "target": eval_y[fold.valid],
             })
             fold_ics.append(daily_rank_ic(frame, pred_col="score",
                                           target_col="target", date_col="trade_date"))
@@ -154,6 +166,8 @@ class FoldObjective:
             value = -1.0
 
         trial.set_user_attr("params", params)
+        trial.set_user_attr("objective",
+                            self.objective.name if self.objective else None)
         trial.set_user_attr("icir", float(value))
         trial.set_user_attr("fold_ic", [float(s.mean()) for s in fold_ics])
         trial.set_user_attr("best_iteration", int(np.median(best_iters)))
@@ -181,6 +195,7 @@ class TrialRecorder:
             "number": trial.number,
             "state": trial.state.name,
             "value": trial.value,
+            "objective": trial.user_attrs.get("objective"),
             "icir": trial.user_attrs.get("icir"),
             "params": trial.user_attrs.get("params"),
             "fold_ic": trial.user_attrs.get("fold_ic"),
@@ -215,42 +230,79 @@ class BayesianOptimizer:
         self.args = args
         self.argv = argv
         self.adapter = build_adapter(args.model, args)
+        self.objective = resolve_objective(
+            args.model, {}, override=getattr(args, "objective", None))
+        self.train_label_col = args.target_col or self.objective.train_label_col(
+            args.hold_days)
+        self.eval_label_col = self.objective.eval_label_col(args.hold_days)
+        for col in (self.train_label_col, self.eval_label_col):
+            horizon = label_horizon(col)
+            if horizon is not None and horizon != args.hold_days:
+                raise ValueError(
+                    f"标签列 {col} 的期限 {horizon} 与 --hold-days {args.hold_days} 不一致")
         self.dataset: CVDataset | None = None
         self.out_root = args.out_root / args.model
         self.recorder = TrialRecorder(self.out_root)
 
     @property
-    def target_col(self) -> str:
-        return self.args.target_col or "gaussian_rank5"
-
-    @property
     def study_name(self) -> str:
-        return self.args.study_name or f"bayes_{self.args.model}"
+        if self.args.study_name:
+            return self.args.study_name
+        base = f"bayes_{self.args.model}"
+        if self.objective.family == "regression":
+            return base
+        return f"{base}_{self.objective.name}"
+
+    def load_eval_label(self, split: Split, start_time, end_time) -> np.ndarray:
+        """读取与 split.key 对齐的连续评估标签（gaussian_rank{hold_days}）。"""
+        if self.eval_label_col == self.train_label_col:
+            return split.y
+        target = (pl.scan_parquet(self.args.target)
+                  .filter(pl.col("trade_date").is_between(start_time, end_time))
+                  .select(KEY_COL + [self.eval_label_col]).collect())
+        joined = split.key.join(target, on=KEY_COL, how="left",
+                                maintain_order="left")
+        return joined[self.eval_label_col].to_numpy()
 
     def prepare(self) -> None:
+        schema = set(pl.scan_parquet(self.args.target).collect_schema().names())
+        missing = [col for col in (self.train_label_col, self.eval_label_col)
+                   if col not in schema]
+        if missing:
+            raise ValueError(
+                f"标签文件 {self.args.target} 缺少列 {missing}；"
+                f"请先重建 target_y（含 relevance{self.args.hold_days}），"
+                "或检查 --target-col / --objective")
         cfg = load_column_config(self.args.column_config)
         start_time, end_time = TRAIN_EFF
         split = load_slice(self.args.factor_panel, self.args.extra_panel,
                            start_time, end_time,
-                           label=self.args.target, label_col=self.target_col,
+                           label=self.args.target, label_col=self.train_label_col,
                            cfg=cfg, drop_null_label=True)
-        purge_days = self.args.purge_days or 2 * self.args.hold_days
+        if self.objective.label_dtype == "int":
+            split = ensure_integer_label(split)
+        eval_y = self.load_eval_label(split, start_time, end_time)
+        purge_days = self.args.purge_days or self.args.hold_days + 1
         folds = ExpandingFolds(split.key["trade_date"], self.args.val_years,
                                purge_days).plan()
         logger.info("expanding folds: %s (purge %d 交易日)",
                     [(f.year, f.train.stop, f.valid.stop - f.valid.start) for f in folds],
                     purge_days)
 
-        dataset = CVDataset(split=split, folds=folds)
+        dataset = CVDataset(split=split, folds=folds, eval_y=eval_y)
         self.feature = split.feature
         for fold in reversed(folds):
-            train_pool = self.adapter.build_train_pool(dataset.x[fold.train],
-                                                       dataset.y[fold.train],
-                                                       self.feature)
+            train_group = (dataset.groups_of(fold.train)
+                           if self.objective.need_group else None)
+            valid_group = (dataset.groups_of(fold.valid)
+                           if self.objective.need_group else None)
+            train_pool = self.adapter.build_train_pool(
+                dataset.x[fold.train], dataset.y[fold.train],
+                self.feature, group=train_group)
             dataset.train_pools[fold.year] = train_pool
             dataset.valid_pools[fold.year] = self.adapter.build_valid_pool(
                 dataset.x[fold.valid], dataset.y[fold.valid], train_pool,
-                self.feature)
+                self.feature, group=valid_group)
         self.dataset = dataset
 
     def build_study(self) -> optuna.Study:
@@ -268,7 +320,8 @@ class BayesianOptimizer:
         self.recorder.flush(study)
         objective = FoldObjective(self.adapter, self.dataset,
                                   self.args.search_rounds,
-                                  self.args.search_early_stopping)
+                                  self.args.search_early_stopping,
+                                  self.objective)
         logger.info("start %s search: %d trials, storage=%s",
                     self.adapter.name, self.args.n_trials, self.args.storage)
         t0 = time.time()
@@ -298,7 +351,8 @@ class BayesianOptimizer:
             factor_panel=self.args.factor_panel,
             extra_panel=self.args.extra_panel,
             target=self.args.target,
-            target_col=self.args.target_col,
+            target_col=self.train_label_col,
+            eval_target_col=self.eval_label_col,
             column_config=self.args.column_config,
             hold_days=self.args.hold_days,
             out=out,
@@ -385,11 +439,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--extra-panel", default=None, type=Path)
     ap.add_argument("--target", required=True, type=Path)
     ap.add_argument("--target-col", default=None, type=str)
+    ap.add_argument("--objective", default=None, type=str,
+                    help="训练目标（缺省回归；如 lambdarank / rank:ndcg / YetiRank）")
     ap.add_argument("--column-config", default=None, type=Path)
     ap.add_argument("--hold-days", default=10, type=int, choices=list(HOLD_DAYS))
     ap.add_argument("--val-years", nargs="+", type=int, default=[2019, 2020, 2021, 2022])
     ap.add_argument("--purge-days", default=None, type=int,
-                    help="验证块之前剔除的交易日数，默认 2 × hold_days")
+                    help="验证块之前剔除的交易日数，默认 hold_days + 1")
     ap.add_argument("--n-trials", default=60, type=int)
     ap.add_argument("--search-rounds", default=500, type=int)
     ap.add_argument("--search-early-stopping", default=30, type=int)

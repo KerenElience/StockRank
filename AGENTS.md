@@ -136,7 +136,7 @@ e:/code/venv/Scripts/python.exe scripts/portfolio/risk_model_barra.py
 | 管线阶段 | 目录 | 主要脚本 |
 |---|---|---|
 | 1-3 数据获取/构建/标签 | `scripts/data/` | `pandownload.py`、`localbuild_database.py`、`industry.py`、`financial_pit.py`、`risk_free.py`、`get_share_status.py`、`build_feature_panel.py`、`rankz_features.py`、`build_suspend.py`、`build_isst_from_csv.py`、`price_limit.py`、`target_y_neutralized.py` |
-| 4-5 因子清理与 IC | `scripts/factor/` | `collinearity.py`、`factor_daily_ic.py`、`factor_ic_candidates.py` |
+| 4-5 因子清理与 IC | `scripts/factor/` | `collinearity.py`、`factor_daily_ic.py`、`factor_ic_candidates.py`、`factor_screen.py`（评估→逻辑/粗滤→相关去重→mkt 时序筛选→Löwdin 正交化→RFE→drop JSON `screen_rescreen.json`；默认 `--end-year 2024` 且剔除末 10 交易日，2025 起留作样本外；产物 `runs/factor_screen/`，正交面板 `ORTH_PANEL`；全样本版归档 `runs/archive_biased_screen/` 不作参考） |
 | 6-8 模型适配/调优/训练 | `scripts/model/` | `model_adapters.py`、`bayesian_opt.py`、`scan_vol_floor.py`、`train_common.py`、`lgb_train.py`、`xgboost_train.py`、`catboost_train.py`、`rolling_train.py`、`predict_latest.py`、`blend_predictions.py` |
 | 9-11 Barra/组合/风控 | `scripts/portfolio/` | `backtest.py`（行情/规则/引擎/绩效）、`barra_model.py`（Barra 风险模型）、`barra_portfolio.py`（μ 标定/权重/回测入口）、`risk_model_barra.py`（模型 CLI）、`eval.py`、`strategy_sweep.py`；CNE5 差异见 `scripts/portfolio/README.md` |
 | 12 绘图与监控 | `scripts/report/` | `plot_run.py`、`shap_audit.py` |
@@ -170,6 +170,16 @@ e:/code/venv/Scripts/python.exe scripts/portfolio/risk_model_barra.py
 - `--limit-dates` / `--limit-stocks` 是试算开关，必须配合 `--out` 指向临时目录，防止覆盖正式面板。
 
 ## 关键约定与常见坑
+
+### 代码风格
+1. 尽量避免使用隐藏函数命名例如下划线开头的（允许lambda函数存在），注意并非严苛限制
+2. 保持高内聚、低耦合
+3. 保持面向对象的书写开发风格，减少特有的函数游离，需要反复调用的函数允许原子化独立
+4. 落盘的代码应该保持可复用性，临时验证代码允许硬编码
+5. 函数以及对象的说明文档参照google的docstring风格书写
+6. 关键变量名需要清晰易懂且具象
+7. 禁止在脚本中注释修改日志，脚本/模块的整体docstrings应该简明扼要说明文档的功能，若注意事项过多应该直接在对应的脚本父目录下生成README.md单独说明。
+8. 存放文件位置禁止硬编码在脚本中，可提供输入参数供用户确认存放文件夹或文件路径
 
 ### 前视与日期
 

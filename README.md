@@ -6,7 +6,7 @@
 2. 数据：对于NaN值的边界处理完善；
 3. 数据：使用DuckDB列式存储日线原始数据（单线写入，多线读取），节省内存，加快读取；
 4. 数据：因子行业+自由流通市值中性化+rank（剔除上市不足 180 自然日的次新股；质量/盈利因子先做行业内 rank；估值因子保留亏损股的负 EP/BP），确保模型不受风格切换影响（使用$t_{close-n}\~t_{close}$日数据执行训练）；
-5. 数据：标签行业+自由流通市值中性化+rank+逆高斯变换(对停牌\涨跌停\st特殊处理)，与特征构造对称，确保模型不在缝隙中学习，标签使用\D = [3, 5, 10, 15,  20\]日构建满足大多数预测需求（原始收益计算使用$log(t_{open}+1+D) - log(t_{open}+1)$）; 模型优化标签的mse等同于优化排序结果，损失也好计算，便后续的RL侧进行同类比较；
+5. 数据：**接受风格Beta，非纯alpha**，标签进行行业+自由流通市值中性化+rank+逆高斯变换(对停牌\涨跌停\st特殊处理)，与特征构造对称，确保模型不在缝隙中学习，标签使用\D = [3, 5, 10, 15,  20\]日构建满足大多数预测需求。（原始收益计算使用$log(t_{open}+1+D) - log(t_{open}+1)$）; 模型优化标签的mse等同于优化排序结果，损失也好计算，便后续的RL侧进行同类比较；
 6. 数据：采用Polar与PyArrow对数据进行流式处理，高精度计算，低精度存储。因子数据计算精度控制在float64，落盘控制在float32存储友好；
 7. 探索：支持Optuna对lgb\xgb\cat模型调参，采用Purged/embargo策略进行Fold；
 8. 探索：支持lgb\xgb\cat模型独立验证，自带IC评估器；
@@ -163,7 +163,7 @@ rankz面板存储采用float32
 虽然显示ic在20日最大，但是实测使用20日的gaussian_rank做标签训练结果进行回测反而偏低，原因是20日受到更多的市场下跌影响，模型获得的alpha收益远不能抵消beta带来的影响。
 
 ## Barra归因
-风格因子按 CNE5 的 10 因子口径（Beta、Momentum、Size、EarningsYield、ResidualVol、Growth、BookToPrice、Leverage、Liquidity、NonlinearSize），行业因子以哑变量进入回归并施加市值加权零和约束。EarningsYield = ETOP（亏损股用 BaoStock `epsTTM` 做 PIT 回填）+ CETOP 代理（`CFOToOR × MBRevenue / 总市值`）；Growth = `0.47 SGRO + 0.24 EGRO`（SGRO 用 MBRevenue、EGRO 用 epsTTM，按可用权重归一）。EPIBS/EGIBS 分析师预期不可得；`EBIT/EV` 作为诊断字段，`ebitToInterest` 是利息保障倍数而非 EV。具体描述符权重、半衰期与不可复现项见 `scripts/portfolio/risk_model_barra.py` 模块 docstring。
+风格因子按 CNE5 的 10 因子口径（Beta、Momentum、Size、EarningsYield、ResidualVol、Growth、BookToPrice、Leverage、Liquidity、NonlinearSize）具体实现及差异见`scripts/portfolio`模块 [README.md](scripts/portfolio/README.md)。
 
 <p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/13_style_exposure.png" alt="风格暴露" width = "600"></p>
 <p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/14_attribution.png" alt="收益构成" width = "600"></p>

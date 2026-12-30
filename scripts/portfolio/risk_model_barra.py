@@ -108,8 +108,8 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s [%(levelname)s] %(message)s", force=True)
     ap = argparse.ArgumentParser(description="Barra 风格风险模型")
-    ap.add_argument("--start", default="2018-01-01", type=str)
-    ap.add_argument("--end", default="2025-12-31", type=str)
+    ap.add_argument("--start", default="2019-01-01", type=str)
+    ap.add_argument("--end", default="2026-12-10", type=str)
     ap.add_argument("--lookback-days", default=900, type=int,
                     help="日历日回看；CNE5 Momentum 需 504+21 个交易日，900 日约 600 交易日")
     ap.add_argument("--halflife", default=90, type=int,

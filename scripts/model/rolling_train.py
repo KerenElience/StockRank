@@ -17,14 +17,18 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from scripts.model.model_adapters import MODEL_CHOICES, build_adapter  # noqa: E402
+from scripts.model.model_adapters import (MODEL_CHOICES,  # noqa: E402
+                                          apply_objective_override,
+                                          build_adapter, resolve_objective)
 from scripts.common.metrics import daily_rank_ic, ic_summary  # noqa: E402
 from scripts.common.panel import mean_rank_score  # noqa: E402
 from scripts.common.schema import KEY_COL  # noqa: E402
 from scripts.common.windows import HOLD_DAYS  # noqa: E402
 from scripts.portfolio.eval import evaluate  # noqa: E402
-from scripts.model.train_common import (Split, load_column_config,  # noqa: E402
-                                           load_slice, slice_split)
+from scripts.model.train_common import (Split, ensure_integer_label,  # noqa: E402
+                                           label_horizon, load_column_config,
+                                           load_slice, slice_split,
+                                           trade_date_groups)
 
 logger = logging.getLogger(__name__)
 
@@ -136,16 +140,34 @@ class RollingTrainer:
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.adapter = build_adapter(args.model, args)
-        self.params = json.loads(args.params_json.read_text(encoding="utf-8"))
-        self.target_col = args.target_col or "gaussian_rank5"
+        params = json.loads(args.params_json.read_text(encoding="utf-8"))
+        self.params = apply_objective_override(
+            args.model, params, getattr(args, "objective", None))
+        self.objective = resolve_objective(args.model, self.params)
+        self.train_label_col = args.target_col or self.objective.train_label_col(
+            args.hold_days)
+        self.eval_label_col = self.objective.eval_label_col(args.hold_days)
+        for col in (self.train_label_col, self.eval_label_col):
+            horizon = label_horizon(col)
+            if horizon is not None and horizon != args.hold_days:
+                raise ValueError(
+                    f"标签列 {col} 的期限 {horizon} 与 --hold-days {args.hold_days} 不一致")
         self.split: Split | None = None
         self.models_dir = args.out / "models"
 
     def load(self) -> None:
+        schema = set(pl.scan_parquet(self.args.target).collect_schema().names())
+        missing = [col for col in (self.train_label_col, self.eval_label_col)
+                   if col not in schema]
+        if missing:
+            raise ValueError(
+                f"标签文件 {self.args.target} 缺少列 {missing}；"
+                f"请先重建 target_y（含 relevance{self.args.hold_days}），"
+                "或检查 --target-col / --objective")
         cfg = load_column_config(self.args.column_config)
         self.split = load_slice(self.args.factor_panel, self.args.extra_panel,
                                 self.args.train_start, self.args.oos_end,
-                                label=self.args.target, label_col=self.target_col,
+                                label=self.args.target, label_col=self.train_label_col,
                                 cfg=cfg, drop_null_label=False)
         if not self.split.key["trade_date"].is_sorted():
             raise ValueError("面板必须按 trade_date 升序排列")
@@ -172,11 +194,20 @@ class RollingTrainer:
         valid = slice_split(self.split, window.valid) if window.valid else None
         if valid is not None:
             valid = valid.dropna_label()
+        if self.objective.label_dtype == "int":
+            train = ensure_integer_label(train)
+            if valid is not None:
+                valid = ensure_integer_label(valid)
+        train_group = (trade_date_groups(train.key["trade_date"])
+                       if self.objective.need_group else None)
+        valid_group = (trade_date_groups(valid.key["trade_date"])
+                       if valid is not None and self.objective.need_group else None)
 
-        train_pool = self.adapter.build_train_pool(train.x, train.y, train.feature)
-        valid_pool = (self.adapter.build_valid_pool(valid.x, valid.y, train_pool,
-                                                    valid.feature)
-                      if valid is not None else None)
+        train_pool = self.adapter.build_train_pool(
+            train.x, train.y, train.feature, group=train_group)
+        valid_pool = (self.adapter.build_valid_pool(
+            valid.x, valid.y, train_pool, valid.feature, group=valid_group)
+            if valid is not None else None)
         train_rows, valid_rows = train.x.shape[0], 0 if valid is None else valid.x.shape[0]
         train.release()
         if valid is not None:
@@ -224,7 +255,7 @@ class RollingTrainer:
 
     def label_rows(self, rows: slice) -> int:
         y = self.split.y[rows.start:rows.stop]
-        return int(np.count_nonzero(~np.isnan(y)))
+        return int(np.count_nonzero(np.isfinite(y)))
 
     def replay_window(self, window: Window, test: Split,
                       paths: list[Path]) -> tuple[pl.DataFrame, dict]:
@@ -273,14 +304,14 @@ class RollingTrainer:
                            compression="zstd", compression_level=5)
 
         target = pl.scan_parquet(self.args.target).select(
-            KEY_COL + [self.target_col]).collect()
+            KEY_COL + [self.eval_label_col]).collect()
         joined = pred.join(target, on=KEY_COL, how="left")
 
         by_period = []
         for record in records:
             subset = joined.filter(pl.col("period") == record["label"])
             summary = ic_summary(daily_rank_ic(subset, pred_col="score",
-                                               target_col=self.target_col,
+                                               target_col=self.eval_label_col,
                                                date_col="trade_date"))
             by_period.append({**record,
                               "IC mean": summary["IC mean"],
@@ -289,6 +320,10 @@ class RollingTrainer:
 
         results = {
             "model": self.args.model,
+            "objective": self.objective.name,
+            "objective_family": self.objective.family,
+            "train_label_col": self.train_label_col,
+            "eval_label_col": self.eval_label_col,
             "params": self.adapter.apply_runtime(self.params),
             "rounds": self.args.rounds,
             "early_stopping": self.args.early_stopping,
@@ -298,7 +333,7 @@ class RollingTrainer:
             "train_years": self.args.train_years,
             "period": self.args.period,
             "purge_days": self.args.purge_days or self.args.hold_days + 1,
-            "overall": evaluate(pred, self.args.target, self.target_col,
+            "overall": evaluate(pred, self.args.target, self.eval_label_col,
                                 self.args.hold_days),
             "by_period": by_period,
         }
@@ -319,6 +354,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--target-col", default=None, type=str)
     ap.add_argument("--column-config", default=None, type=Path, help="need to drop the panel columns, drop_prefix: [...], drop: [...]")
     ap.add_argument("--params-json", required=True, type=Path, help = "model params")
+    ap.add_argument("--objective", default=None, type=str,
+                    help="覆盖 params-json 中的 objective/loss_function")
     ap.add_argument("--hold-days", default=5, type=int, choices=list(HOLD_DAYS))
     ap.add_argument("--period", default="quarter", choices=PERIOD_CHOICES)
     ap.add_argument("--mode", default="expanding", choices=MODE_CHOICES)

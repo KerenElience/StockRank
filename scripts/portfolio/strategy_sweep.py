@@ -18,9 +18,10 @@ from scripts.common.panel import rank_pct  # noqa: E402
 from scripts.common.paths import STATUS_DB  # noqa: E402
 from scripts.common.schema import KEY_COL  # noqa: E402
 from scripts.portfolio.backtest import (COST_COMMISION_RATE,  # noqa: E402
-                                        SIZE_HI, SIZE_LO, Backtester,
+                                        SIZE_Q_HI, SIZE_Q_LO, Backtester,
                                         BufferScheme, Market, ReturnLoader,
-                                        build_market, yearly_stats)
+                                        UniverseFilter, build_market,
+                                        yearly_stats)
 
 logger = logging.getLogger(__name__)
 
@@ -39,10 +40,12 @@ def load_scores(paths: list[Path]) -> pl.DataFrame:
 
 
 def build_variants(market: Market, args) -> list[tuple[str, object]]:
+    size_filter = UniverseFilter(
+        size_q_lo=args.size_q_lo, size_q_hi=args.size_q_hi,
+        min_ff_cap_yi=args.min_ff_cap_yi, min_adv_yi=args.min_adv_yi)
     return [
         (f"buf{high:.2f}/{low:.2f} t{top_k}",
-         BufferScheme(market, top_k, high, low,
-                      size_lo=args.size_lo, size_hi=args.size_hi))
+         BufferScheme(market, top_k, high, low, size_filter=size_filter))
         for top_k in TOP_K_GRID for high, low in BUFFER_GRID
     ]
 
@@ -53,8 +56,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--start", default=dt.date(2019, 1, 1), type=dt.date.fromisoformat)
     ap.add_argument("--end", default=dt.date(2025, 12, 31), type=dt.date.fromisoformat)
     ap.add_argument("--commission-rate", default=COST_COMMISION_RATE, type=float)
-    ap.add_argument("--size-lo", default=SIZE_LO, type=float)
-    ap.add_argument("--size-hi", default=SIZE_HI, type=float)
+    ap.add_argument("--size-q-lo", default=SIZE_Q_LO, type=float,
+                    help="每日 log 自由流通市值下分位（0~1，0 表示不设下界）")
+    ap.add_argument("--size-q-hi", default=SIZE_Q_HI, type=float,
+                    help="每日 log 自由流通市值上分位（0~1，1 表示不设上界）")
+    ap.add_argument("--min-ff-cap-yi", default=None, type=float,
+                    help="最低自由流通市值（亿元）")
+    ap.add_argument("--min-adv-yi", default=None, type=float,
+                    help="最低 20 日平均成交额（亿元）")
     ap.add_argument("--out", default=None, type=Path)
     return ap.parse_args(argv)
 

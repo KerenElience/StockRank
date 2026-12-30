@@ -81,3 +81,38 @@ $$\Sigma = B F B^\top + \mathrm{diag}(\delta)$$
 | 特异方差半衰期 / 收缩 K | 45 / 40 |
 | 因子协方差半衰期 | 90 |
 | Eigen 收缩 / VRA 范围 | 0.5 / [0.5, 2.0] |
+
+## 7. 回测交易成本与整手约束
+
+回测引擎 ``Backtester`` 的逐日成交成本由 ``TradingCostModel`` 估算：
+
+$$\mathrm{cost}_t=\mathrm{fee}_t+\mathrm{slippage}_t+\mathrm{impact}_t$$
+
+- **券商费用 `fee`**：佣金（双向，单边最低 5 元）、过户费（双向，PIT）、印花税（卖出，PIT 生效日：2023-08-28 起 0.05%，此前 0.10%）。
+- **固定滑点 `slippage`**：按成交额绝对值计，单边默认 `COST_SLIPPAGE_RATE = 0.0005`（5bp）。
+- **冲击成本 `impact`**：按单票成交额占信号日 ADV（过去 `ADV_WINDOW = 20` 个交易日成交额均值，单位千元）的比例估算：
+  $$\mathrm{impact\_rate}_i=\min\big(\mathrm{COST\_IMPACT\_COEF}\cdot\sqrt{\mathrm{participation}_i},\ \mathrm{COST\_IMPACT\_CAP}\big)$$
+  默认系数 `0.01`、单笔上限 `0.05`；ADV 缺失按参与率 100% 保守处理。ADV 只使用信号日及以前的数据，执行日使用次日开盘。
+- **整手约束 `lot_size`**：默认 100 股/手，按未复权开盘价 `raw_open` 与成交前组合市值换算整数手；先按可卖标记整手卖出，再在可用现金内按整手买入（不足部分按比例缩量）。`lot_size=0` 可关闭，退回连续权重成交。初始资金 `capital`（默认 100 万）同时用于最低佣金与整手换算。
+- 逐日明细新增列：`fee`、`slippage`、`impact`，`cost = fee + slippage + impact`；`net = gross - cost`。`eval.py` 与 `buffer_eval` 支持 `--slippage-rate`、`--impact-coef`、`--max-impact-rate`、`--lot-size`、`--capital`、`--commission-rate` 覆盖默认值，并在 `results.json` 的 `portfolio config` 中记录。
+
+例如：
+
+```bash
+e:/code/venv/Scripts/python.exe scripts/portfolio/eval.py \
+    --predictions runs/xxx/predictions.parquet \
+    --target data/target_y_neutralized.parquet \
+    --target-col gaussian_rank10 --hold-days 10 \
+    --slippage-rate 0.0005 --impact-coef 0.01 --lot-size 100 --capital 1000000
+```
+
+## 8. 候选池市值与流动性过滤
+
+回测不再使用固定 `size` z-score 区间；候选池过滤由 `UniverseFilter` 表达，所有条件只约束新买入：
+
+- **每日分位带**（默认）：`size_q_lo = 0.10`、`size_q_hi = 1.00`，即默认只剔除当日自由流通市值最低 10%，上界默认不限制；按当日截面 `size = z(log(close×free_float_share))` 的分位过滤，等价于按自由流通市值排序过滤；如需限制大市值可设 `--size-q-hi 0.90`；
+- **绝对自由流通市值下限**：`min_ff_cap_yi`（亿元），对应 `free_float_mv`（万元）；
+- **绝对 ADV 下限**：`min_adv_yi`（亿元），对应 `adv`（千元，过去 20 日平均成交额）。
+
+分位阈值与绝对阈值按 AND 叠加；全部使用信号日及以前的数据。`eval.py`、`strategy_sweep.py` 与 `barra_portfolio.py` 支持 `--size-q-lo`、`--size-q-hi`、`--min-ff-cap-yi`、`--min-adv-yi`，传入 `--size-q-lo 0 --size-q-hi 1` 可关闭分位带。
+

@@ -26,10 +26,11 @@ if str(ROOT) not in sys.path:
 
 from scripts.common.paths import ORIGIN_DB, STATUS_DB  # noqa: E402
 from scripts.common.windows import TRADING_DAYS  # noqa: E402
-from scripts.portfolio.backtest import (COST_COMMISION_RATE, SIZE_HI,  # noqa: E402
-                                        SIZE_LO, BufferScheme, Market,
+from scripts.portfolio.backtest import (COST_COMMISION_RATE, SIZE_Q_HI,  # noqa: E402
+                                        SIZE_Q_LO, BufferScheme, Market,
                                         RebalanceScheme, ReturnLoader,
-                                        build_market, run_scheme)
+                                        UniverseFilter, build_market,
+                                        run_scheme)
 from scripts.portfolio.barra_model import (STYLE, BarraRiskModel,  # noqa: E402
                                            MarketPanel, ewma_var_at,
                                            load_panel)
@@ -239,7 +240,7 @@ class BarraScheme(WarnOnce, RebalanceScheme):
                  risk_aversion: float = 1.0, alpha_scale: float = ALPHA_SCALE,
                  max_weight: float = 0.05, ind_band: float = 0.10,
                  style_neutral: bool = False, turnover_penalty: float = 0.0,
-                 size_lo: float = SIZE_LO, size_hi: float = SIZE_HI,
+                 size_filter: UniverseFilter | None = None,
                  calibrator: "AlphaCalibrator | None" = None):
         super().__init__(market)
         if rebalance < 1:
@@ -254,10 +255,7 @@ class BarraScheme(WarnOnce, RebalanceScheme):
         self.ind_band = ind_band
         self.style_neutral = style_neutral
         self.turnover_penalty = turnover_penalty
-        self.size_lo = size_lo
-        self.size_hi = size_hi
-        self.use_size = (market.size is not None
-                          and bool(np.isfinite(market.size).any()))
+        self.size_filter = size_filter if size_filter is not None else UniverseFilter()
         self.step_count = 0
         self.warned = False
         self.grid = ModelGrid(model, market)
@@ -287,9 +285,7 @@ class BarraScheme(WarnOnce, RebalanceScheme):
                   else np.zeros(len(market.codes), dtype=bool))
         ok = (market.buyable[k] & ~delist
               & (self.grid.codes >= 0) & np.isfinite(scores))
-        if self.use_size:
-            size = market.size[k]
-            ok = ok & (size >= self.size_lo) & (size <= self.size_hi)
+        ok = ok & self.size_filter.mask(market, k)
         idx = np.flatnonzero(ok)
         if idx.size < 20:
             return None
@@ -605,6 +601,10 @@ def run_barra_backtest(
         trend_low: float = 0.5,
         trend_exit: float | None = None,
         lookback_days: int = 900,
+        size_q_lo: float | None = SIZE_Q_LO,
+        size_q_hi: float | None = SIZE_Q_HI,
+        min_ff_cap_yi: float | None = None,
+        min_adv_yi: float | None = None,
         weight_path: Path | None = None) -> dict:
     """Barra 组合回测编排。
 
@@ -657,8 +657,11 @@ def run_barra_backtest(
     model.build()
     logger.info("Barra 面板 %d 只 × %d 日", len(panel.codes), len(model.rows))
 
+    size_filter = UniverseFilter(
+        size_q_lo=size_q_lo, size_q_hi=size_q_hi,
+        min_ff_cap_yi=min_ff_cap_yi, min_adv_yi=min_adv_yi)
     if mode == "buffer":
-        scheme = BufferScheme(market, top_k)
+        scheme = BufferScheme(market, top_k, size_filter=size_filter)
         risk_model = BarraWeights(
             model, market, mode=weight_mode, risk_aversion=risk_aversion,
             alpha_scale=alpha_scale, max_weight=max_weight,
@@ -671,7 +674,7 @@ def run_barra_backtest(
             risk_aversion=risk_aversion, alpha_scale=alpha_scale,
             max_weight=max_weight, ind_band=ind_band,
             style_neutral=style_neutral, turnover_penalty=turnover_penalty,
-            calibrator=calibrator)
+            size_filter=size_filter, calibrator=calibrator)
         risk_model = None
     result, summary = run_scheme(
         scheme, start, end, commission_rate=commission_rate,
@@ -723,6 +726,14 @@ def add_common_args(ap: argparse.ArgumentParser) -> None:
     ap.add_argument("--trend-window", type=int, default=0)
     ap.add_argument("--trend-low", type=float, default=0.5)
     ap.add_argument("--trend-exit", type=float, default=None)
+    ap.add_argument("--size-q-lo", type=float, default=SIZE_Q_LO,
+                    help="每日 log 自由流通市值下分位（0~1，0 表示不设下界）")
+    ap.add_argument("--size-q-hi", type=float, default=SIZE_Q_HI,
+                    help="每日 log 自由流通市值上分位（0~1，1 表示不设上界）")
+    ap.add_argument("--min-ff-cap-yi", type=float, default=None,
+                    help="最低自由流通市值（亿元）")
+    ap.add_argument("--min-adv-yi", type=float, default=None,
+                    help="最低 20 日平均成交额（亿元）")
     ap.add_argument("--lookback-days", type=int, default=900)
     ap.add_argument("--out", type=Path, default=None, help="逐日收益写出路径")
     ap.add_argument("--weights-out", type=Path, default=None,
@@ -792,6 +803,8 @@ def main(argv: list[str] | None = None) -> int:
         rebuy_return=args.rebuy_return, trend_min_days=args.trend_min_days,
         commission_rate=args.commission_rate, trend_window=args.trend_window,
         trend_low=args.trend_low, trend_exit=args.trend_exit,
+        size_q_lo=args.size_q_lo, size_q_hi=args.size_q_hi,
+        min_ff_cap_yi=args.min_ff_cap_yi, min_adv_yi=args.min_adv_yi,
         lookback_days=args.lookback_days, weight_path=args.weights_out)
     if args.command == "buffer":
         result = run_barra_backtest(
