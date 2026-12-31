@@ -5,7 +5,7 @@
 缺失的交易日记为停牌。--tail-days 内仍有行情的股票视为在市，区间延伸到日历
 末尾，用于标记尚未结束的停牌；已退市股票的时间跨度长于该阈值，不受影响。
 
-库中原有的 isST 与 created_at 保持不变，其余行按推导结果覆盖。
+库中原有的 isST、isDelisting 与 created_at 保持不变，其余行按推导结果覆盖。
 
 用法：
   e:/code/venv/Scripts/python.exe scripts/data/build_suspend.py
@@ -33,6 +33,11 @@ TABLE = "st_daily"
 UNIVERSES = ("table", "all")
 
 logger = logging.getLogger("build_suspend")
+
+
+def ensure_schema(con: duckdb.DuckDBPyConnection) -> None:
+    """确保状态表包含退市整理期的逐日 PIT 字段。"""
+    con.execute(f"ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS isDelisting TINYINT")
 
 
 def span_sql(universe: str) -> str:
@@ -79,7 +84,8 @@ def write_back(con: duckdb.DuckDBPyConnection, since) -> tuple[int, int, int]:
     lo = f"DATE '{since.isoformat()}'"
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE _old AS
-        SELECT stock_code, date, isST, created_at FROM {TABLE} WHERE date >= {lo}
+        SELECT stock_code, date, isST, isDelisting, created_at
+        FROM {TABLE} WHERE date >= {lo}
     """)
     dropped = con.execute("""
         SELECT COUNT(*) FROM _old o ANTI JOIN _new n
@@ -87,8 +93,10 @@ def write_back(con: duckdb.DuckDBPyConnection, since) -> tuple[int, int, int]:
     """).fetchone()[0]
     con.execute(f"DELETE FROM {TABLE} WHERE date >= {lo}")
     con.execute(f"""
-        INSERT INTO {TABLE} (stock_code, date, isST, suspend, created_at, updated_at)
-        SELECT n.stock_code, n.date, o.isST, n.suspend,
+        INSERT INTO {TABLE} (
+            stock_code, date, isST, isDelisting, suspend, created_at, updated_at
+        )
+        SELECT n.stock_code, n.date, o.isST, o.isDelisting, n.suspend,
                COALESCE(o.created_at, now()), now()
         FROM _new n
         LEFT JOIN _old o ON o.stock_code = n.stock_code AND o.date = n.date
@@ -112,6 +120,7 @@ def run(price_db: Path, status_db: Path, since, tail_days: int,
     con = duckdb.connect(str(status_db))
     con.execute(f"ATTACH '{Path(price_db).as_posix()}' AS price (READ_ONLY)")
     try:
+        ensure_schema(con)
         con.execute(span_sql(universe))
         build_grid(con, since, tail_days)
         rows, suspended = con.execute(

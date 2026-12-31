@@ -29,13 +29,14 @@ logger = logging.getLogger(__name__)
 
 PRICE_LIMIT = ORIGIN_DB.parent / "price_limit.parquet"
 SCORE_FFILL_LIMIT = 5  # 预测缺失超过该交易日数后不再沿用旧分数
-DELIST_PATTERN = "退"  # 退市整理期股票名前缀/后缀通常含“退”
 DELIST_NO_QUOTE_DAYS = 60  # 连续无报价超过该交易日数，按最后报价强制清算
 ADV_WINDOW = 20  # 冲击成本使用的成交额滚动均值窗口（交易日）
 
 
 @dataclass
 class Market:
+    """回测矩阵；``buyable``/``sellable`` 仅表示开盘成交可行性。"""
+
     dates: list[dt.date]
     codes: list[str]
     score: np.ndarray
@@ -50,13 +51,17 @@ class Market:
     raw_open: np.ndarray | None = None
     adv: np.ndarray | None = None
     free_float_mv: np.ndarray | None = None
+    signal_valid: np.ndarray | None = None
+    is_st: np.ndarray | None = None
 
 
 class ReturnLoader:
-    """重建复权开盘价网格，返回收益、可交易标记与自由流通市值 z-score。
+    """重建复权开盘价网格，返回收益、市场事实与开盘成交掩码。
 
     ``size = z(log(close × free_float_share))``；``cap = close × total_share``
-    保留给 Barra。``stock_panel()`` 一次读库，供回测与风险模型共用。
+    保留给 Barra。``buyable``/``sellable`` 只包含停牌、开盘涨跌停、退市等
+    成交约束；ST 等投资偏好由策略层的 ``UniverseFilter`` 决定。
+    ``stock_panel()`` 一次读库，供回测与风险模型共用。
     """
 
     def __init__(self, start: dt.date, end: dt.date,
@@ -84,7 +89,7 @@ class ReturnLoader:
                 " s.close * NULLIF(s.free_float_share, 0) AS free_float_mv,"
                 " s.volume / 10 AS volume, s.amount AS amount,"
                 " s.total_share, s.free_float_share, s.pe_ttm, s.pb, s.ps_ttm, s.dv_ttm,"
-                " sw.sw_lvl1_code AS industry, s.name"
+                " sw.sw_lvl1_code AS industry"
                 " FROM stock_daily s"
                 f" LEFT JOIN read_parquet('{sw_path}') sw"
                 " ON sw.stock_code = s.stock_code AND sw.date = s.date"
@@ -99,11 +104,13 @@ class ReturnLoader:
 
         同时保留未复权开盘价 ``raw_open`` 与成交额滚动均值 ``adv``（千元），
         分别用于整手约束和滑点/冲击成本；``adv`` 仅使用当日及以前数据。
+        返回的 ``delist`` 仅表示连续无报价的兜底清算信号，退市整理期状态
+        由 ``frame()`` 从 PIT 状态表 ``isDelisting`` 并入。
         """
         frame = (self.stock_panel()
                  .filter(pl.col("trade_date").is_between(self.start, self.end))
                  .select(["stock_code", "trade_date", "open", "raw_open",
-                          "amount", "name"])
+                          "close", "amount"])
                  .rename({"open": "price"}))
         frame = frame.filter(pl.col("price").is_not_null() & (pl.col("price") > 0))
         if frame.is_empty():
@@ -128,18 +135,16 @@ class ReturnLoader:
                     pl.col("has_quote").fill_null(False),
                     pl.col("price").forward_fill().over("stock_code"),
                     pl.col("raw_open").forward_fill().over("stock_code"),
-                    pl.col("name").forward_fill().over("stock_code"),
                     pl.col("amount").fill_null(0.0))
                 .with_columns(
                     (pl.col("price").shift(-1).over("stock_code")
                      / pl.col("price") - 1.0).alias("ret"),
-                    # 名称含“退”是开盘可知信号；连续无报价则按最后报价清算
-                    (pl.col("name").str.contains(DELIST_PATTERN).fill_null(False)
-                     | (pl.col("has_quote").cast(pl.Int8)
-                        .rolling_sum(window_size=DELIST_NO_QUOTE_DAYS,
-                                     min_samples=DELIST_NO_QUOTE_DAYS)
-                        .over("stock_code") == 0).fill_null(False)
-                     ).alias("delist"),
+                    # 连续无报价是时点可观测的兜底清算信号；退市整理期由
+                    # PIT 状态表 isDelisting 在 frame() 中并入。
+                    (pl.col("has_quote").cast(pl.Int8)
+                     .rolling_sum(window_size=DELIST_NO_QUOTE_DAYS,
+                                  min_samples=DELIST_NO_QUOTE_DAYS)
+                     .over("stock_code") == 0).fill_null(False).alias("delist"),
                     (pl.col("amount")
                      .rolling_mean(window_size=self.adv_window, min_samples=1)
                      .over("stock_code").alias("adv"))))
@@ -153,11 +158,28 @@ class ReturnLoader:
                                       "raw_open", "adv"])
 
     def frame(self) -> pl.DataFrame:
+        """返回全量网格及信号资格、投资事实和开盘成交掩码。
+
+        不按 ST 或开盘涨停删除任何行；这些状态仅作为列供策略或成交层
+        在对应时点使用。
+        """
         con = duckdb.connect(str(self.status_db), read_only=True)
+        columns = {
+            row[0] for row in con.execute("DESCRIBE st_daily").fetchall()
+        }
+        delisting_expr = (
+            "isDelisting" if "isDelisting" in columns
+            else "CAST(NULL AS TINYINT) AS isDelisting"
+        )
+        status_query = f"""
+            SELECT stock_code, CAST(date AS DATE) AS trade_date,
+                   isST, {delisting_expr}, suspend
+            FROM st_daily
+            WHERE date BETWEEN ? AND ? AND {mainboard_sql()}
+        """
         suspend = con.execute(
-            "SELECT stock_code, CAST(date AS DATE) AS trade_date, isST, suspend"
-            " FROM st_daily WHERE date BETWEEN ? AND ? AND " + mainboard_sql(),
-            [self.start, self.end]).pl()
+            status_query, [self.start, self.end]
+        ).pl()
         con.close()
 
         limit = (pl.scan_parquet(PRICE_LIMIT)
@@ -179,6 +201,10 @@ class ReturnLoader:
 
         if "delist" not in frame.columns:
             frame = frame.with_columns(pl.lit(False).alias("delist"))
+        frame = frame.with_columns(
+            (pl.col("delist").fill_null(False)
+             | pl.col("isDelisting").fill_null(0).eq(1)).alias("delist")
+        )
         quoted_rows = frame.filter(pl.col("has_quote"))
         missing_status = quoted_rows.filter(pl.col("suspend").is_null()).height
         missing_limit = quoted_rows.filter(pl.col("open_limit_up").is_null()).height
@@ -191,8 +217,9 @@ class ReturnLoader:
         return frame.select(
             KEY_COL + ["ret", "excess", "has_quote", "size", "free_float_mv",
                        "delist", "raw_open", "adv",
-                       (liquid & (pl.col("isST").fill_null(0) != 1)
-                        & (pl.col("open_limit_up").fill_null(0) == 0)
+                       pl.col("isST").fill_null(0).eq(1).alias("is_st"),
+                       (liquid & ~delist).alias("signal_valid"),
+                       (liquid & (pl.col("open_limit_up").fill_null(0) == 0)
                         & ~delist).alias("buyable"),
                        # 卖出同样只使用开盘已知信息；退市整理期按最后报价强制清算
                        ((liquid & (pl.col("open_limit_down").fill_null(0) == 0))
@@ -238,6 +265,10 @@ def build_market(pred: pl.DataFrame, rets: pl.DataFrame) -> Market:
     excess = grid_numeric(rets, "excess", shape, date_pos, code_pos)
     buyable = grid_boolean(rets, "buyable", shape, date_pos, code_pos)
     sellable = grid_boolean(rets, "sellable", shape, date_pos, code_pos)
+    signal_valid = (grid_boolean(rets, "signal_valid", shape, date_pos, code_pos)
+                    if "signal_valid" in rets.columns else None)
+    is_st = (grid_boolean(rets, "is_st", shape, date_pos, code_pos)
+             if "is_st" in rets.columns else None)
     delist = (grid_boolean(rets, "delist", shape, date_pos, code_pos)
               if "delist" in rets.columns
               else np.zeros(shape, dtype=bool))
@@ -277,7 +308,8 @@ def build_market(pred: pl.DataFrame, rets: pl.DataFrame) -> Market:
     return Market(dates=dates, codes=codes, score=score, pct=pct, ret=ret,
                   excess=excess, buyable=buyable, sellable=sellable,
                   delist=delist, size=size, bench=bench,
-                  raw_open=raw_open, adv=adv, free_float_mv=free_float_mv)
+                  raw_open=raw_open, adv=adv, free_float_mv=free_float_mv,
+                  signal_valid=signal_valid, is_st=is_st)
 
 
 def performance_stats(returns: list, periods_per_year=252, rf=0.0):
@@ -368,18 +400,20 @@ SIZE_Q_HI = 1.00
 
 @dataclass(frozen=True)
 class UniverseFilter:
-    """候选池过滤：每日市值分位带与绝对市值/ADV 下限按需组合。
+    """候选池投资约束：ST、每日市值分位带与绝对市值/ADV 下限按需组合。
 
     ``size_q_lo/size_q_hi`` 为每日截面 ``size`` 的分位阈值（0~1）；
     ``min_ff_cap_yi`` / ``min_adv_yi`` 的单位为亿元，分别对应最小流通市值、最小ADV值
-    ``free_float_mv``（万元）与 ``adv``（千元）。所有条件均使用信号日
-    及以前的数据，默认只约束新买入。
+    ``free_float_mv``（万元）与 ``adv``（千元）。``exclude_st`` 默认排除 ST，
+    是策略偏好，不改变行情矩阵本身。所有条件均使用信号日及以前的数据，
+    默认只约束新买入；分位阈值在传入的基础信号池内计算。
     """
 
     size_q_lo: float | None = SIZE_Q_LO
     size_q_hi: float | None = SIZE_Q_HI
     min_ff_cap_yi: float | None = None
     min_adv_yi: float | None = None
+    exclude_st: bool = True
 
     def __post_init__(self) -> None:
         for name in ("size_q_lo", "size_q_hi"):
@@ -390,14 +424,25 @@ class UniverseFilter:
                 and self.size_q_lo > self.size_q_hi):
             raise ValueError("size_q_lo 不能大于 size_q_hi")
 
-    def mask(self, market: Market, signal_idx: int) -> np.ndarray:
-        """返回 signal_idx 日满足市值分位与绝对市值/ADV 条件的掩码。"""
+    def mask(self, market: Market, signal_idx: int,
+             base_mask: np.ndarray | None = None) -> np.ndarray:
+        """返回 signal_idx 日满足基础池、ST、市值与流动性条件的掩码。
+
+        Args:
+            market: 回测市场矩阵。
+            signal_idx: 信号日下标。
+            base_mask: 可选的基础信号池；分位阈值仅在该池的有效 ``size`` 内计算。
+        """
         ok = np.ones(len(market.codes), dtype=bool)
+        if base_mask is not None:
+            ok &= np.asarray(base_mask, dtype=bool)
+        if self.exclude_st and market.is_st is not None:
+            ok &= ~market.is_st[signal_idx]
         if self.size_q_lo is not None or self.size_q_hi is not None:
             if market.size is None:
                 raise ValueError("size_q 过滤需要 market.size")
             size = market.size[signal_idx]
-            finite = np.isfinite(size)
+            finite = np.isfinite(size) & ok
             if not finite.any():
                 return np.zeros(len(market.codes), dtype=bool)
             vals = size[finite]
@@ -405,7 +450,7 @@ class UniverseFilter:
                   if self.size_q_lo is not None else -np.inf)
             hi = (np.quantile(vals, self.size_q_hi)
                   if self.size_q_hi is not None else np.inf)
-            ok &= finite & (size >= lo) & (size <= hi)
+            ok &= np.isfinite(size) & (size >= lo) & (size <= hi)
         if self.min_ff_cap_yi is not None:
             if market.free_float_mv is None:
                 raise ValueError("min_ff_cap_yi 过滤需要 market.free_float_mv")
@@ -453,6 +498,14 @@ class RebalanceScheme(ABC):
         value = self.weights if weights is None else weights
         self.history.append((date, np.asarray(value, dtype=np.float64).copy()))
 
+    def signal_universe(self, signal_idx: int) -> np.ndarray:
+        """返回信号日可用的基础股票池：有报价、未停牌且非退市整理。"""
+        if self.market.signal_valid is not None:
+            return self.market.signal_valid[signal_idx]
+        if self.market.delist is not None:
+            return ~self.market.delist[signal_idx]
+        return np.ones(self.n_codes, dtype=bool)
+
     def save_weights(self, path: Path) -> None:
         """把已记录的逐日组合权重保存为 pickle 长表。"""
         rows = []
@@ -474,8 +527,9 @@ class RebalanceScheme(ABC):
 class BufferScheme(RebalanceScheme):
     """缓冲调仓：``pct ≥ high`` 新买入，``pct < low`` 卖出，中间持有。
 
-    ``size_filter`` 只约束新买入；``persist`` 要求过去若干日持续达标。
-    卖出受阻时实际持仓可暂时超过 ``top_k``。
+    ``size_filter`` 只约束新买入，同时负责 ST 等策略偏好；开盘涨跌停、停牌
+    等成交约束由 ``Backtester.fill_orders`` 在实际成交日执行。``persist`` 要求
+    过去若干日持续达标。卖出受阻时实际持仓可暂时超过 ``top_k``。
     """
 
     def __init__(self, market: Market, top_k: int,
@@ -498,16 +552,20 @@ class BufferScheme(RebalanceScheme):
         super().reconcile(weights)
         self.held = set(np.flatnonzero(weights > 0).tolist())
 
-    def in_band(self, signal_idx: int) -> np.ndarray:
-        return self.size_filter.mask(self.market, signal_idx)
+    def in_band(self, signal_idx: int,
+                base_mask: np.ndarray | None = None) -> np.ndarray:
+        return self.size_filter.mask(self.market, signal_idx, base_mask=base_mask)
 
     def pick(self, signal_idx: int, limit: int,
              condition: np.ndarray | None = None) -> list[int]:
-        """按分数降序选前 ``limit`` 只：可买、分数有效、在市值区间内；
-        ``condition`` 为额外的布尔筛选条件。"""
+        """按分数降序选前 ``limit`` 只：信号有效、分数有效、满足策略约束。
+
+        ``condition`` 为额外的布尔筛选条件。
+        """
         scores = self.market.score[signal_idx]
-        mask = (self.market.buyable[signal_idx] & np.isfinite(scores)
-                & self.in_band(signal_idx))
+        base_mask = self.signal_universe(signal_idx)
+        mask = (np.isfinite(scores) & base_mask
+                & self.in_band(signal_idx, base_mask=base_mask))
         if condition is not None:
             mask = mask & condition
         candidates = np.flatnonzero(mask)
@@ -767,9 +825,10 @@ class Backtester:
                     signal_idx: int, nav_value: float | None = None) -> np.ndarray:
         """按成交日开盘已知的可买/可卖标记模拟成交，返回实际权重。
 
-        ``signal_idx`` 为成交日；``buyable``/``sellable`` 必须只由开盘价、
-        昨收、停牌与 ST 状态决定，不能使用当日 high/low/close（一字板）等
-        收盘后才知道的信息。退市整理期股票强制清零目标并清算。
+        ``signal_idx`` 为成交日；``buyable``/``sellable`` 只表达开盘时的成交
+        可行性（停牌、开盘涨跌停、退市等），不能使用当日 high/low/close 等
+        收盘后才知道的信息；ST 等策略偏好已由选股层处理。退市整理期股票
+        强制清零目标并清算。
         提供 ``nav_value`` 且行情含 ``raw_open`` 时按整手股数取整。
         """
         target = np.array(target, dtype=np.float64, copy=True)
@@ -1017,6 +1076,7 @@ def buffer_eval(
     impact_coef: float = COST_IMPACT_COEF,
     max_impact_rate: float = COST_IMPACT_CAP,
     lot_size: int = LOT_SIZE,
+    exclude_st: bool = True,
 ) -> dict:
     """缓冲调仓组合的绩效块：逐日盯市，受每日市值分位与绝对市值/ADV 过滤约束。"""
     pred = predictions.select(["trade_date", "stock_code", "score"])
@@ -1028,7 +1088,8 @@ def buffer_eval(
         market, k, high, low,
         size_filter=UniverseFilter(
             size_q_lo=size_q_lo, size_q_hi=size_q_hi,
-            min_ff_cap_yi=min_ff_cap_yi, min_adv_yi=min_adv_yi))
+            min_ff_cap_yi=min_ff_cap_yi, min_adv_yi=min_adv_yi,
+            exclude_st=exclude_st))
     backtest = Backtester(market, scheme,
                           commission_rate=commission_rate,
                           capital=capital,

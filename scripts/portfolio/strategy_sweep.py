@@ -42,7 +42,8 @@ def load_scores(paths: list[Path]) -> pl.DataFrame:
 def build_variants(market: Market, args) -> list[tuple[str, object]]:
     size_filter = UniverseFilter(
         size_q_lo=args.size_q_lo, size_q_hi=args.size_q_hi,
-        min_ff_cap_yi=args.min_ff_cap_yi, min_adv_yi=args.min_adv_yi)
+        min_ff_cap_yi=args.min_ff_cap_yi, min_adv_yi=args.min_adv_yi,
+        exclude_st=args.exclude_st)
     return [
         (f"buf{high:.2f}/{low:.2f} t{top_k}",
          BufferScheme(market, top_k, high, low, size_filter=size_filter))
@@ -64,6 +65,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="最低自由流通市值（亿元）")
     ap.add_argument("--min-adv-yi", default=None, type=float,
                     help="最低 20 日平均成交额（亿元）")
+    ap.add_argument("--include-st", action="store_false", dest="exclude_st",
+                    default=True, help="允许新买入 ST 股票（默认排除）")
     ap.add_argument("--out", default=None, type=Path)
     return ap.parse_args(argv)
 

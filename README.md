@@ -125,9 +125,9 @@ python scripts/data/pandownload.py
 ```python scripts/data/financial_pit.py```
 ### 2.2 更新 PIT 无风险利率（日/周执行，Barra Beta 依赖）
 ```python scripts/data/risk_free.py```
-### 3. 补充停牌信息（新日期在这里生成，isST 暂为 NULL）
+### 3. 补充停牌信息（新日期在这里生成，isST/isDelisting 暂为 NULL）
 ```python scripts/data/build_suspend.py --since <上一交易日>```
-### 4. 补充 isST（读到 isST 为 NULL 的日期就会处理）
+### 4. 补充 ST 与退市整理状态（读到 isST/isDelisting 为 NULL 的日期就会处理）
 ```python scripts/data/build_isst_from_csv.py```
 ### 5. 更新price_limit.parquet
 ```python scripts/data/price_limit.py --out <data/price_limit.parquet>```
@@ -168,3 +168,9 @@ rankz面板存储采用float32
 <p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/13_style_exposure.png" alt="风格暴露" width = "600"></p>
 <p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/14_attribution.png" alt="收益构成" width = "600"></p>
 <p><img src="https://github.com/KerenElience/StockRank/blob/main/figure/04_factor_drift.png" alt="top20因子漂移" width = "600"></p>
+
+## License / 许可证
+
+本项目采用 [MIT Non-Commercial License](LICENSE)：在 MIT 条款基础上将授权范围限定为非商业用途。商业使用需事先取得版权所有者书面许可。
+
+该许可证属于修改版 MIT，并非 OSI 认可的标准 MIT 开源许可证。

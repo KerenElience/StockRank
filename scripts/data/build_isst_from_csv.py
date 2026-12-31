@@ -1,13 +1,14 @@
 """
-从付费源按日 CSV 的名称字段派生 ST 状态，写入 share_status.duckdb 的 st_daily.isST。
+从付费源按日 CSV 的名称字段派生 ST 与退市整理状态，写入 share_status.duckdb
+的 st_daily.isST、st_daily.isDelisting。
 
-名称以 ST / *ST / SST / S*ST 开头记为 1，否则 0。付费源的历史文件名称是单一
-快照（整段历史被重刷成同一批名字），不能用于历史判定；只有当日留存、逐日追加
-的 CSV 才是时点名称。因此每个日期写入前都与库中已有 isST 做混淆比对，库中判为
-ST 而名称未体现的比例超过 --max-miss（或反向超过 --max-false）时拒绝该日期，
-重刷过的历史目录会在这里暴露。
+名称以 ST / *ST / SST / S*ST 开头记为 isST=1；名称包含“退”记为
+isDelisting=1。付费源的历史文件名称是单一快照（整段历史被重刷成同一批名字），
+不能用于历史判定；只有当日留存、逐日追加的 CSV 才是时点名称。因此每个日期写入
+前都与库中已有 isST 做混淆比对，库中判为 ST 而名称未体现的比例超过 --max-miss
+（或反向超过 --max-false）时拒绝该日期，重刷过的历史目录会在这里暴露。
 
-默认只填 isST 为空的日期；--force 覆盖已有值。--verify 只比对不写库。
+默认只填状态为空的日期；--force 覆盖已有值。--verify 只比对不写库。
 
 用法：
   e:/code/venv/Scripts/python.exe scripts/data/build_isst_from_csv.py
@@ -36,6 +37,7 @@ TABLE = "st_daily"
 NAME = "名称"
 CODE = "代码"
 ST_PATTERN = r"^S?\*?ST"
+DELIST_PATTERN = r"退"
 MIN_SAMPLES = 100
 
 logger = logging.getLogger("build_isst")
@@ -52,16 +54,23 @@ def dated_files(csv_dir: Path) -> dict[dt.date, Path]:
     return files
 
 
-def st_from_name(frame: pl.DataFrame, day: dt.date) -> pl.DataFrame:
-    """单日 CSV → (stock_code, date, isST)。名称缺失的行不产出。"""
+def risk_from_name(frame: pl.DataFrame, day: dt.date) -> pl.DataFrame:
+    """单日 CSV → (stock_code, date, isST, isDelisting)。名称缺失行不产出。"""
     return (frame.select(pl.col(CODE).alias("stock_code"),
                          pl.col(NAME).alias("name"))
             .filter(pl.col("name").is_not_null())
             .with_columns(
                 pl.col("name").str.strip_chars().str.contains(ST_PATTERN)
                 .cast(pl.Int8).alias("isST"),
+                pl.col("name").str.strip_chars()
+                .str.contains(DELIST_PATTERN).cast(pl.Int8).alias("isDelisting"),
                 pl.lit(day, dtype=pl.Date).alias("date"))
-            .select("stock_code", "date", "isST"))
+            .select("stock_code", "date", "isST", "isDelisting"))
+
+
+def ensure_schema(con: duckdb.DuckDBPyConnection) -> None:
+    """确保状态表包含退市整理期的逐日 PIT 字段。"""
+    con.execute(f"ALTER TABLE {TABLE} ADD COLUMN IF NOT EXISTS isDelisting TINYINT")
 
 
 def name_check(derived: pl.DataFrame, existing: pl.DataFrame) -> dict | None:
@@ -90,16 +99,24 @@ def update_rows(con: duckdb.DuckDBPyConnection, frame: pl.DataFrame,
                 force: bool) -> int:
     """把派生值写入库中已存在的 (stock_code, date) 行，返回命中行数。"""
     con.register("_upd", frame.to_arrow())
-    cond = "" if force else " AND s.isST IS NULL"
+    cond = "" if force else " AND (s.isST IS NULL OR s.isDelisting IS NULL)"
     affected = con.execute(f"""
         SELECT COUNT(*) FROM {TABLE} s JOIN _upd u
         ON s.stock_code = u.stock_code AND s.date = u.date{cond}
     """).fetchone()[0]
+    update_st = "u.isST" if force else f"COALESCE({TABLE}.isST, u.isST)"
+    update_delisting = (
+        "u.isDelisting" if force
+        else f"COALESCE({TABLE}.isDelisting, u.isDelisting)"
+    )
     con.execute(f"""
-        UPDATE {TABLE} SET isST = u.isST, updated_at = now()
+        UPDATE {TABLE} SET isST = {update_st},
+                           isDelisting = {update_delisting},
+                           updated_at = now()
         FROM _upd u
         WHERE {TABLE}.stock_code = u.stock_code AND {TABLE}.date = u.date
-    """ + ("" if force else f" AND {TABLE}.isST IS NULL"))
+    """ + ("" if force else
+           f" AND ({TABLE}.isST IS NULL OR {TABLE}.isDelisting IS NULL)"))
     con.unregister("_upd")
     return affected
 
@@ -113,8 +130,10 @@ def run(csv_dir: Path, status_db: Path, max_miss: float, max_false: float,
 
     con = duckdb.connect(str(status_db))
     try:
+        ensure_schema(con)
         pending = set(con.execute(
-            "SELECT DISTINCT date FROM st_daily WHERE isST IS NULL").pl()["date"].to_list())
+            "SELECT DISTINCT date FROM st_daily"
+            " WHERE isST IS NULL OR isDelisting IS NULL").pl()["date"].to_list())
         targets = sorted(d for d in files if force or d in pending)
         logger.info("目录 %s 共 %d 日，待处理 %d 日", csv_dir, len(files), len(targets))
         if not targets:
@@ -128,7 +147,7 @@ def run(csv_dir: Path, status_db: Path, max_miss: float, max_false: float,
         kept, rejected, unchecked = [], [], []
         for day in targets:
             frame = pl.read_csv(files[day], encoding="utf8", columns=[CODE, NAME])
-            derived = st_from_name(frame, day)
+            derived = risk_from_name(frame, day)
             check = name_check(derived, existing.filter(pl.col("date") == day))
             if check is None:
                 unchecked.append(day)
@@ -139,8 +158,11 @@ def run(csv_dir: Path, status_db: Path, max_miss: float, max_false: float,
                              day, check["miss"] * 100, check["false"] * 100, check["rows"])
                 continue
             else:
-                logger.info("%s 名称核对通过（漏标 %.1f%% / 误标 %.1f%%，ST 样本 %d）",
-                            day, check["miss"] * 100, check["false"] * 100, check["st"])
+                logger.info(
+                    "%s 名称核对通过（漏标 %.1f%% / 误标 %.1f%%，ST 样本 %d，退市整理 %d）",
+                    day, check["miss"] * 100, check["false"] * 100,
+                    check["st"], derived["isDelisting"].sum(),
+                )
             kept.append(derived)
 
         if verify:
@@ -162,7 +184,9 @@ def run(csv_dir: Path, status_db: Path, max_miss: float, max_false: float,
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    ap = argparse.ArgumentParser(description="从按日 CSV 的名称派生 isST 写入 st_daily")
+    ap = argparse.ArgumentParser(
+        description="从按日 CSV 的名称派生 isST/isDelisting 写入 st_daily"
+    )
     ap.add_argument("--csv-dir", type=Path, default=PROJECT_DIR / "data/new",
                     help="按日 CSV 目录（默认 data/new）")
     ap.add_argument("--status-db", type=Path, default=STATUS_DB,

@@ -2,8 +2,10 @@
 """ST 状态同步（baostock 源）——download.py 全量、auto_data_update.py 增量共用。
 
 数据契约（share_status.duckdb，表 st_daily）：
-    stock_code | date | isST (Int8: 1=ST/*ST, 0=正常) | suspend (Int8: 1=停牌, 0=正常)
-  - 本脚本只写 isST；suspend 由 build_suspend.py 从行情库缺失行推导。
+    stock_code | date | isST (Int8: 1=ST/*ST, 0=正常) |
+    isDelisting (Int8: 1=退市整理, 0=正常) | suspend (Int8: 1=停牌, 0=正常)
+  - 本脚本只写 isST；isDelisting 由 build_isst_from_csv.py 从按日 CSV 派生，
+    suspend 由 build_suspend.py 从行情库缺失行推导。
   - baostock 的 isST 为 "0"/"1" 字符串，空串 → null。
   - 无该股票记录 ≠ 错误（区间无交易日）。
 
@@ -152,12 +154,17 @@ class ShareStatus():
                     stock_code VARCHAR NOT NULL,
                     date       DATE NOT NULL,
                     isST       TINYINT,
+                    isDelisting TINYINT,
                     suspend    TINYINT,
                     created_at TIMESTAMP,
                     updated_at TIMESTAMP,
                     PRIMARY KEY (stock_code, date)
                 )
             """)
+            con.execute(
+                f"ALTER TABLE {TABLE} "
+                "ADD COLUMN IF NOT EXISTS isDelisting TINYINT"
+            )
 
     def last_dates(self) -> dict[str, date]:
         """{stock_code: 库中最后日期}。"""

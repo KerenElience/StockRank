@@ -108,11 +108,12 @@ e:/code/venv/Scripts/python.exe scripts/portfolio/eval.py \
 
 ## 8. 候选池市值与流动性过滤
 
-回测不再使用固定 `size` z-score 区间；候选池过滤由 `UniverseFilter` 表达，所有条件只约束新买入：
+回测不再使用固定 `size` z-score 区间；候选池投资约束由 `UniverseFilter` 表达，所有条件只约束新买入：
 
-- **每日分位带**（默认）：`size_q_lo = 0.10`、`size_q_hi = 1.00`，即默认只剔除当日自由流通市值最低 10%，上界默认不限制；按当日截面 `size = z(log(close×free_float_share))` 的分位过滤，等价于按自由流通市值排序过滤；如需限制大市值可设 `--size-q-hi 0.90`；
+- **ST 排除**（默认）：`exclude_st = True`，在信号日基于 PIT `isST` 排除新买入；传入 `--include-st` 可允许买入 ST，默认保持排除；
+- **每日分位带**（默认）：`size_q_lo = 0.10`、`size_q_hi = 1.00`，即默认只剔除当日自由流通市值最低 10%，上界默认不限制；分位阈值在信号日有效、未停牌、非退市整理且满足 ST 策略的基础池内计算，按 `size = z(log(close×free_float_share))` 排序；如需限制大市值可设 `--size-q-hi 0.90`；
 - **绝对自由流通市值下限**：`min_ff_cap_yi`（亿元），对应 `free_float_mv`（万元）；
 - **绝对 ADV 下限**：`min_adv_yi`（亿元），对应 `adv`（千元，过去 20 日平均成交额）。
 
-分位阈值与绝对阈值按 AND 叠加；全部使用信号日及以前的数据。`eval.py`、`strategy_sweep.py` 与 `barra_portfolio.py` 支持 `--size-q-lo`、`--size-q-hi`、`--min-ff-cap-yi`、`--min-adv-yi`，传入 `--size-q-lo 0 --size-q-hi 1` 可关闭分位带。
+分位阈值与绝对阈值按 AND 叠加；全部使用信号日及以前的数据。开盘涨跌停、停牌和退市整理属于成交约束，由成交日 `buyable`/`sellable` 在 `Backtester.fill_orders` 中执行，不混入信号日选股条件。`eval.py`、`strategy_sweep.py` 与 `barra_portfolio.py` 支持 `--include-st`、`--size-q-lo`、`--size-q-hi`、`--min-ff-cap-yi`、`--min-adv-yi`，传入 `--size-q-lo 0 --size-q-hi 1` 可关闭分位带。
 

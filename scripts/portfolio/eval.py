@@ -54,6 +54,7 @@ def evaluate(
     max_impact_rate: float = COST_IMPACT_CAP,
     lot_size: int = LOT_SIZE,
     capital: float = DEFAULT_CAPITAL,
+    exclude_st: bool = True,
 ) -> dict:
     """信号指标块 + 缓冲调仓组合绩效块。"""
     start_time, end_time = predictions["trade_date"].min(), predictions["trade_date"].max()
@@ -76,7 +77,8 @@ def evaluate(
                             impact_coef=impact_coef,
                             max_impact_rate=max_impact_rate,
                             lot_size=lot_size,
-                            capital=capital)
+                            capital=capital,
+                            exclude_st=exclude_st)
     return {
         "n_rows": len(df),
         "n_dates": df["trade_date"].n_unique(),
@@ -90,6 +92,7 @@ def evaluate(
                 "size_q_hi": size_q_hi,
                 "min_ff_cap_yi": min_ff_cap_yi,
                 "min_adv_yi": min_adv_yi,
+                "exclude_st": exclude_st,
             },
             "size_source": "stock_daily close*free_float_share, 每日 log 自由流通市值分位与绝对市值/ADV 过滤",
             "commission_rate": commission_rate,
@@ -141,6 +144,9 @@ def main(argv: list[str] | None = None) -> int:
                     help="最低自由流通市值（亿元），与分位条件按 AND 叠加")
     ap.add_argument("--min-adv-yi", type=float, default=None,
                     help="最低 20 日平均成交额（亿元），与分位条件按 AND 叠加")
+    ap.add_argument("--include-st", action="store_false", dest="exclude_st",
+                    default=True,
+                    help="允许新买入 ST 股票（默认排除）")
     ap.add_argument("--rebuy-return", type=float, default=0.0,
                     help="降仓后市场单日涨幅超过该值即恢复满仓，0 表示关闭")
     ap.add_argument("--trend-min-days", type=int, default=0,
@@ -175,7 +181,8 @@ def main(argv: list[str] | None = None) -> int:
                    impact_coef=args.impact_coef,
                    max_impact_rate=args.max_impact_rate,
                    lot_size=args.lot_size,
-                   capital=args.capital)
+                   capital=args.capital,
+                   exclude_st=args.exclude_st)
     print(json.dumps(out, indent=2, default=str))
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)

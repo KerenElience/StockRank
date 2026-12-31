@@ -283,9 +283,9 @@ class BarraScheme(WarnOnce, RebalanceScheme):
         scores = market.score[k]
         delist = (market.delist[k] if market.delist is not None
                   else np.zeros(len(market.codes), dtype=bool))
-        ok = (market.buyable[k] & ~delist
-              & (self.grid.codes >= 0) & np.isfinite(scores))
-        ok = ok & self.size_filter.mask(market, k)
+        base = self.signal_universe(k) & ~delist & (self.grid.codes >= 0)
+        ok = (base & np.isfinite(scores)
+              & self.size_filter.mask(market, k, base_mask=base))
         idx = np.flatnonzero(ok)
         if idx.size < 20:
             return None
@@ -605,6 +605,7 @@ def run_barra_backtest(
         size_q_hi: float | None = SIZE_Q_HI,
         min_ff_cap_yi: float | None = None,
         min_adv_yi: float | None = None,
+        exclude_st: bool = True,
         weight_path: Path | None = None) -> dict:
     """Barra 组合回测编排。
 
@@ -659,7 +660,8 @@ def run_barra_backtest(
 
     size_filter = UniverseFilter(
         size_q_lo=size_q_lo, size_q_hi=size_q_hi,
-        min_ff_cap_yi=min_ff_cap_yi, min_adv_yi=min_adv_yi)
+        min_ff_cap_yi=min_ff_cap_yi, min_adv_yi=min_adv_yi,
+        exclude_st=exclude_st)
     if mode == "buffer":
         scheme = BufferScheme(market, top_k, size_filter=size_filter)
         risk_model = BarraWeights(
@@ -734,6 +736,9 @@ def add_common_args(ap: argparse.ArgumentParser) -> None:
                     help="最低自由流通市值（亿元）")
     ap.add_argument("--min-adv-yi", type=float, default=None,
                     help="最低 20 日平均成交额（亿元）")
+    ap.add_argument("--include-st", action="store_false", dest="exclude_st",
+                    default=True,
+                    help="允许新买入 ST 股票（默认排除）")
     ap.add_argument("--lookback-days", type=int, default=900)
     ap.add_argument("--out", type=Path, default=None, help="逐日收益写出路径")
     ap.add_argument("--weights-out", type=Path, default=None,
@@ -805,6 +810,7 @@ def main(argv: list[str] | None = None) -> int:
         trend_low=args.trend_low, trend_exit=args.trend_exit,
         size_q_lo=args.size_q_lo, size_q_hi=args.size_q_hi,
         min_ff_cap_yi=args.min_ff_cap_yi, min_adv_yi=args.min_adv_yi,
+        exclude_st=args.exclude_st,
         lookback_days=args.lookback_days, weight_path=args.weights_out)
     if args.command == "buffer":
         result = run_barra_backtest(
